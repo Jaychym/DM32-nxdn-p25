@@ -65,11 +65,13 @@ diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
 +			next_poll = radio_deadline_advance(next_poll, next_period, xTaskGetTickCount());
  		}
  		publish();
-@@ -400,1 +400,4 @@
+@@ -400,3 +400,6 @@
  	radio_sm_init(&sm, hal_millis());
 +#if CONFIG_SCAN
 +	sm.turbo_scan = true;
 +#endif
+ #if CONFIG_DMR
+ 	dmr_call_set_wake(wake);
 diff --git a/core/radio/radio.h b/core/radio/radio.h
 --- a/core/radio/radio.h
 +++ b/core/radio/radio.h
