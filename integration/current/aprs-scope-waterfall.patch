@@ -1,0 +1,304 @@
+diff --git a/core/aprs/aprs.h b/core/aprs/aprs.h
+--- a/core/aprs/aprs.h
++++ b/core/aprs/aprs.h
+@@ -189,3 +189,6 @@
+ void aprs_rx_stats(aprs_rx_stats_t *out);
++#define APRS_SCOPE_SAMPLES 64u
++// Latest consecutive 8 kHz demodulator input samples, copied atomically.
++bool aprs_scope_snapshot(int16_t out[APRS_SCOPE_SAMPLES], uint32_t *seq, uint32_t *stamp);
+ // Received audio (the radio task reads it from the board's receive path or the PCM stream while receiving FM)
+ void aprs_rx_audio(const int16_t *s, size_t n, uint32_t now_ms);
+diff --git a/core/aprs/aprs_int.h b/core/aprs/aprs_int.h
+--- a/core/aprs/aprs_int.h
++++ b/core/aprs/aprs_int.h
+@@ -80,3 +80,6 @@
+ 	bool rx_running;
+ 	uint16_t rx_peak;
++	int16_t scope_samples[APRS_SCOPE_SAMPLES];
++	uint32_t scope_seq, scope_stamp;
++	uint8_t scope_count;
+ 	uint32_t rx_start_fails, rx_retry_ms;	// starts the board refused; the next try (RX_RETRY_MS later)
+diff --git a/core/aprs/aprs_ax25.c b/core/aprs/aprs_ax25.c
+--- a/core/aprs/aprs_ax25.c
++++ b/core/aprs/aprs_ax25.c
+@@ -840,4 +840,36 @@
+-void aprs_rx_audio(const int16_t *s, size_t n, uint32_t now_ms)
+-{
+-	aprs_s.now = now_ms;
++bool aprs_scope_snapshot(int16_t out[APRS_SCOPE_SAMPLES], uint32_t *seq, uint32_t *stamp)
++{
++	if (!out || !seq || !stamp)
++		return false;
++	LOCK();
++	bool ready = aprs_s.scope_count == APRS_SCOPE_SAMPLES;
++	if (ready) {
++		memcpy(out, aprs_s.scope_samples, sizeof aprs_s.scope_samples);
++		*seq = aprs_s.scope_seq;
++		*stamp = aprs_s.scope_stamp;
++	}
++	UNLOCK();
++	return ready;
++}
++
++void aprs_rx_audio(const int16_t *s, size_t n, uint32_t now_ms)
++{
++	aprs_s.now = now_ms;
++	// Keep the newest 64 consecutive samples. Do not hold the lock through demod_frame.
++	if (n) {
++		LOCK();
++		size_t k = n > APRS_SCOPE_SAMPLES ? APRS_SCOPE_SAMPLES : n;
++		size_t keep = aprs_s.scope_count;
++		if (keep + k > APRS_SCOPE_SAMPLES)
++			keep = APRS_SCOPE_SAMPLES - k;
++		memmove(aprs_s.scope_samples,
++			aprs_s.scope_samples + aprs_s.scope_count - keep, keep * sizeof *s);
++		memcpy(aprs_s.scope_samples + keep, s + n - k, k * sizeof *s);
++		aprs_s.scope_count = (uint8_t)(keep + k);
++		if (aprs_s.scope_count == APRS_SCOPE_SAMPLES) {
++			aprs_s.scope_seq++;
++			aprs_s.scope_stamp = now_ms;
++		}
++		UNLOCK();
++	}
+ 	for (size_t i = 0; i < n; i++) {
+diff --git a/core/ui/ui_svc_aprs.h b/core/ui/ui_svc_aprs.h
+--- a/core/ui/ui_svc_aprs.h
++++ b/core/ui/ui_svc_aprs.h
+@@ -21,3 +21,6 @@
+ size_t ui_svc_aprs_last_frame(uint8_t *out, size_t max);
++#if CONFIG_APRS_RX
++bool ui_svc_aprs_scope(int16_t out[APRS_SCOPE_SAMPLES], uint32_t *seq, uint32_t *stamp, aprs_rx_stats_t *stats);
++#endif
+ uint32_t ui_svc_gps_distance(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2);
+ uint8_t ui_svc_aprs_station_count(void);
+diff --git a/core/ui/ui_svc_aprs.c b/core/ui/ui_svc_aprs.c
+--- a/core/ui/ui_svc_aprs.c
++++ b/core/ui/ui_svc_aprs.c
+@@ -62,6 +62,12 @@
+ size_t ui_svc_aprs_last_frame(uint8_t *out, size_t max)
+ {
+ 	return aprs_last_frame(out, max);
+ }
+ 
++bool ui_svc_aprs_scope(int16_t out[APRS_SCOPE_SAMPLES], uint32_t *seq, uint32_t *stamp, aprs_rx_stats_t *stats)
++{
++	aprs_rx_stats(stats);
++	return aprs_scope_snapshot(out, seq, stamp);
++}
++
+ uint32_t ui_svc_gps_distance(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2)
+diff --git a/core/ui/ui_aprs.c b/core/ui/ui_aprs.c
+--- a/core/ui/ui_aprs.c
++++ b/core/ui/ui_aprs.c
+@@ -36,2 +36,6 @@
+ WEAK size_t ui_svc_aprs_last_frame(uint8_t *out, size_t max) { (void)out; (void)max; return 0; }
++#if CONFIG_APRS_RX
++WEAK bool ui_svc_aprs_scope(int16_t out[APRS_SCOPE_SAMPLES], uint32_t *seq, uint32_t *stamp, aprs_rx_stats_t *stats)
++{ (void)out; (void)seq; (void)stamp; memset(stats, 0, sizeof *stats); return false; }
++#endif
+ WEAK uint32_t ui_svc_gps_distance(int32_t a, int32_t b, int32_t c, int32_t d)
+@@ -337,4 +341,4 @@
+ static uint16_t frame_count(void)
+ {
+-	return 1u + frame_addresses + (frame_len + 3u) / 4u;
++	return 2u + frame_addresses + (frame_len + 3u) / 4u;
+ }
+@@ -355,5 +359,9 @@
+ 		sb_str(&l, TR(APRS_DIAG_REFRESH, "Refresh"));
+ 		return;
+ 	}
+-	--i;
++	if (i == 1u) {
++		sb_str(&l, TR(APRS_SCOPE_TITLE, "AFSK scope"));
++		return;
++	}
++	i -= 2u;
+ 	if (i < frame_addresses) {
+@@ -390,4 +398,5 @@
+ 	if (!i) { frame_enter(); ui_dirty(); }
++	else if (i == 1u) ui_push(SCR_APRS_SCOPE, 0);
+ }
+ 
+ const ui_scr_def_t ui_aprs_frame_screen = {
+@@ -401,5 +410,120 @@
+ 	.body = frame_body, .enter = frame_enter, .select = frame_select,
+ };
++
++// Scope and scrolling audio spectrum. This is demodulated 8 kHz AF, not RF I/Q.
++#define SCOPE_BINS 16u
++#define SCOPE_ROWS 18u
++static int16_t scope_pcm[APRS_SCOPE_SAMPLES];
++static uint8_t scope_water[SCOPE_ROWS][SCOPE_BINS];
++static uint8_t scope_next, scope_rows;
++static uint32_t scope_seq, scope_tick_ms;
++static bool scope_waterfall, scope_seen;
++static const int8_t scope_sin[64] = { 0, 12, 25, 37, 49, 60, 71, 81, 90, 98, 106, 112, 117, 122, 125, 126, 127, 126, 125, 122, 117, 112, 106, 98, 90, 81, 71, 60, 49, 37, 25, 12, 0, -12, -25, -37, -49, -60, -71, -81, -90, -98, -106, -112, -117, -122, -125, -126, -127, -126, -125, -122, -117, -112, -106, -98, -90, -81, -71, -60, -49, -37, -25, -12 };
++
++static uint8_t scope_level(unsigned bin)
++{
++	int32_t re = 0, im = 0;
++	// 64-point DFT, bins 2,4,...32: 250 Hz spacing. Triangular window.
++	for (unsigned i = 0; i < APRS_SCOPE_SAMPLES; i++) {
++		unsigned phase = (i * (bin + 1u) * 2u) & 63u;
++		int32_t x = (scope_pcm[i] / 256) * (int32_t)(i < 32u ? i : 63u - i) / 32;
++		re += x * scope_sin[(phase + 16u) & 63u];
++		im += x * scope_sin[phase];
++	}
++	uint32_t mag = (uint32_t)(re < 0 ? -re : re) + (uint32_t)(im < 0 ? -im : im);
++	uint8_t level = 0;
++	for (uint32_t limit = 700u; level < 7u && mag >= limit; limit <<= 1)
++		level++;
++	return level;
++}
++
++static void scope_enter(void)
++{
++	scope_seen = scope_waterfall = false;
++	scope_next = scope_rows = 0;
++	scope_tick_ms = 0;
++}
++
++void ui_aprs_scope_tick(uint32_t now_ms)
++{
++	if (ui_frame()->scr == SCR_APRS_SCOPE && now_ms - scope_tick_ms >= 150u) {
++		scope_tick_ms = now_ms;
++		ui_dirty();
++	}
++}
++
++static bool scope_key(const input_event_t *ev)
++{
++	if (ev->gesture != GESTURE_PRESS || ev->action != ACT_SELECT)
++		return false;
++	scope_waterfall = !scope_waterfall;
++	ui_dirty();
++	return true;
++}
++
++static void scope_draw(void)
++{
++	static const color_t palette[] = {0, RGB565(0,0,80), RGB565(0,40,120), RGB565(0,100,150),
++		RGB565(0,180,130), RGB565(140,210,0), RGB565(250,140,0), RGB565(255,255,220)};
++	aprs_rx_stats_t stats;
++	uint32_t seq = 0, stamp = 0;
++	bool fresh = ui_svc_aprs_scope(scope_pcm, &seq, &stamp, &stats) && ui_st.now_ms - stamp < 1000u;
++	if (fresh && (!scope_seen || seq != scope_seq)) {
++		for (unsigned i = 0; i < SCOPE_BINS; ++i)
++			scope_water[scope_next][i] = scope_level(i);
++		scope_next = (uint8_t)((scope_next + 1u) % SCOPE_ROWS);
++		if (scope_rows < SCOPE_ROWS) ++scope_rows;
++		scope_seen = true;
++		scope_seq = seq;
++	}
++	gfx_clear(ui_col.bg);
++	int top = ui_draw_top(ui_view(), &ui_st, TR(APRS_SCOPE_TITLE, "AFSK scope"),
++		scope_waterfall ? TR(APRS_WATERFALL, "Waterfall") : "8 kHz") + 2;
++	const font_t *font = ui_layout.tiny;
++	char line[40];
++	sbuf_t b;
++	sb_init(&b, line, sizeof line);
++	sb_str(&b, "RX "); sb_u32(&b, stats.frames, 1);
++	sb_str(&b, " FCS "); sb_u32(&b, stats.fcs_errors, 1);
++	gfx_text(font, 1, top, line, ui_col.fg);
++	top += font->h + 2;
++	int w = gfx_width(), bottom = ui_layout.hint_y - font->h - 2, height = bottom - top;
++	if (height > 4 && w > 8) {
++		if (!fresh) {
++			gfx_text(font, 1, top + 1, TR(APRS_SCOPE_WAIT, "Waiting for APRS audio"), ui_col.fg);
++		} else if (scope_waterfall) {
++			for (unsigned row = 0; row < scope_rows; ++row) {
++				unsigned src = (scope_next + SCOPE_ROWS - 1u - row) % SCOPE_ROWS;
++				int y0 = top + (int)row * height / SCOPE_ROWS;
++				int y1 = top + (int)(row + 1u) * height / SCOPE_ROWS;
++				for (unsigned bin = 0; bin < SCOPE_BINS; ++bin) {
++					int x0 = (int)bin * w / SCOPE_BINS, x1 = (int)(bin + 1u) * w / SCOPE_BINS;
++					uint8_t level = scope_water[src][bin];
++					if (level && x1 > x0 && y1 > y0)
++						gfx_fill(x0, y0, x1 - x0, y1 - y0, palette[level]);
++				}
++			}
++		} else {
++			int mid = top + height / 2, prev = mid;
++			gfx_hline(0, mid, w, ui_col.line);
++			for (unsigned i = 0; i < APRS_SCOPE_SAMPLES; ++i) {
++				int x = (int)i * (w - 1) / (APRS_SCOPE_SAMPLES - 1u);
++				int y = mid - (int32_t)scope_pcm[i] * (height / 2 - 1) / 32768;
++				int lo = y < prev ? y : prev, hi = y > prev ? y : prev;
++				if (i) gfx_vline(x, lo, hi - lo + 1, ui_col.rx);
++				else gfx_pixel(x, y, ui_col.rx);
++				prev = y;
++			}
++		}
++		gfx_text(font, 1, bottom + 1, scope_waterfall ? "250 Hz - 4 kHz" : "8 ms", ui_col.dim);
++	}
++	ui_draw_bottom(&ui_st, TR(APRS_SCOPE_HINT, "OK view  Back"));
++	ui_draw_banner(&ui_st);
++}
++const ui_scr_def_t ui_aprs_scope_screen = {
++	.name = "aprs-scope", .flags = SF_FIELD, .prefix = TRN(APRS_SCOPE_TITLE, "AFSK scope"),
++	.draw = scope_draw, .key = scope_key, .enter = scope_enter,
++};
+ #endif
+ 
+ // --- Stations heard (receive builds) ---
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -69,3 +69,3 @@
+-	SCR_NEARBY_REPEATERS, SCR_APRS_FRAME,
++	SCR_NEARBY_REPEATERS, SCR_APRS_FRAME, SCR_APRS_SCOPE,
+ 	SCR_COUNT
+ } ui_scr_t;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -57,4 +57,4 @@
+ #if CONFIG_APRS_RX
+-extern const ui_scr_def_t ui_aprs_frame_screen;
++extern const ui_scr_def_t ui_aprs_frame_screen, ui_aprs_scope_screen;
+ #endif
+ #if CONFIG_POSITION
+@@ -10500,4 +10500,5 @@
+ #if CONFIG_APRS_RX
+ 	[SCR_APRS_FRAME] = &ui_aprs_frame_screen,
++	[SCR_APRS_SCOPE] = &ui_aprs_scope_screen,
+ #endif
+ #if CONFIG_GPS && CONFIG_APRS_RX
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -2700,4 +2700,8 @@
+ 	use_tick(v);
++#if CONFIG_APRS_RX
++	extern void ui_aprs_scope_tick(uint32_t now_ms);
++	ui_aprs_scope_tick(now_ms);
++#endif
+ #if CONFIG_DMR
+ 	hear_all_tick(v);
+ #endif
+diff --git a/tests/host/aprsRadioTest.c b/tests/host/aprsRadioTest.c
+--- a/tests/host/aprsRadioTest.c
++++ b/tests/host/aprsRadioTest.c
+@@ -1112,4 +1112,14 @@
+ static void test_stations_digi_igate(void)
+ {
+ 	reset();
++	uint8_t last[AX25_FRAME_MAX];
++	CHECK(aprs_last_frame(last, sizeof last) == 0);
++	int16_t pcm_scope[APRS_SCOPE_SAMPLES], snap[APRS_SCOPE_SAMPLES];
++	uint32_t seq = 0, stamp = 0;
++	for (unsigned i = 0; i < APRS_SCOPE_SAMPLES; ++i) pcm_scope[i] = (int16_t)(i * 10u);
++	aprs_rx_audio(pcm_scope, APRS_SCOPE_SAMPLES / 2u, now);
++	CHECK(!aprs_scope_snapshot(snap, &seq, &stamp));
++	aprs_rx_audio(pcm_scope + APRS_SCOPE_SAMPLES / 2u, APRS_SCOPE_SAMPLES / 2u, now);
++	CHECK(aprs_scope_snapshot(snap, &seq, &stamp) && seq && stamp == now);
++	CHECK(memcmp(pcm_scope, snap, sizeof snap) == 0);
+ 	aprs_set_test_call("Q1TST");
+@@ -1127,3 +1137,7 @@
+ 	rx_line("Q1ABC-9>APZRDF,WIDE1-1,WIDE2-1:=4903.50N/07201.75W>Mobile");
++	size_t last_n = aprs_last_frame(last, sizeof last);
++	ax25_frame_t decoded;
++	CHECK(last_n && ax25_decode(last, last_n, &decoded));
++	CHECK(aprs_last_frame(last, 1) == 0);
+ 	CHECK(aprs_station_count() == 1);
+ 	aprs_station_t s;

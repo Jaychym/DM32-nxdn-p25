@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #define DSTAR_HEADER_BYTES 39
+#define DSTAR_HEADER_WITH_FCS (DSTAR_HEADER_BYTES + 2)
 #define DSTAR_HEADER_BITS 660
 #define DSTAR_HEADER_AIR_BYTES ((DSTAR_HEADER_BITS + 7) / 8)
 #define DSTAR_VOICE_BYTES 9
@@ -21,6 +22,11 @@ typedef struct {
 	uint8_t flags[3];
 	uint8_t rpt2[8], rpt1[8], ur[8], my[8], suffix[4];
 } dstar_header_t;
+
+// Serialize the same bytes for the opening header and the repeated slow-data header.
+void dstar_header_pack(const dstar_header_t *header, uint8_t raw[DSTAR_HEADER_WITH_FCS]);
+void dstar_slow_header(const uint8_t raw[DSTAR_HEADER_WITH_FCS], uint8_t sequence,
+	uint8_t slow[DSTAR_SLOW_DATA_BYTES]);
 
 // Packed over-the-air bits, earliest bit in bit 0. The header follows frame sync.
 void dstar_header_encode(const dstar_header_t *header, uint8_t air[DSTAR_HEADER_AIR_BYTES]);

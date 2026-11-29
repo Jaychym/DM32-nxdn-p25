@@ -1,0 +1,593 @@
+diff --git a/core/codeplug/codeplug.c b/core/codeplug/codeplug.c
+index d2b5986..e240d66 100644
+--- a/core/codeplug/codeplug.c
++++ b/core/codeplug/codeplug.c
+@@ -456,15 +456,27 @@ static void index_channels(void)
+ 	find_max();
+ }
+ 
++static uint16_t zone_priority[ZONE_SLOTS];
++
+ static void index_zones(void)
+ {
+ 	uint8_t layout, bits[(ZONE_SLOTS + 7u) / 8u];
+ 	zone_count = 0;
++	memset(zone_priority, 0, sizeof zone_priority);
+ 	zone_channels = 80;
+ 	zone_record = ZONE_RECORD_80;
+ 	if (!flash_read(ZONE_LAYOUT, &layout, 1) || !flash_read(ZONE_BITMAP, bits, sizeof(bits))) {
+ 		return;
+ 	}
++	codeplug_kv_cursor_t cursor;
++	uint16_t key;
++	uint8_t value[2];
++	codeplug_kv_begin(&cursor, CODEPLUG_KEY_ZONE_PRIORITY, CODEPLUG_KEY_ZONE_PRIORITY + ZONE_SLOTS - 1);
++	int length;
++	while ((length = codeplug_kv_next(&cursor, &key, value, sizeof value)) >= 0) {
++		if (length == sizeof value)
++			zone_priority[key - CODEPLUG_KEY_ZONE_PRIORITY] = le16(value);
++	}
+ 	zone_channels = layout <= 0x04 ? 80 : 16;
+ 	zone_record = (uint16_t)(ZONE_NAME_LEN + 2u * zone_channels);
+ 	for (unsigned slot = 0; slot < ZONE_SLOTS; slot++) {
+@@ -1015,6 +1027,8 @@ bool codeplug_zone(uint16_t index, zone_t *out)
+ 					break;
+ 				}
+ 				if (is_used(n)) {
++					if (n == zone_priority[zone_slot[index]])
++						out->priority = n;
+ 					out->channels[out->count++] = n;	// skip references to empty or broken records
+ 				}
+ 			}
+@@ -1297,6 +1311,20 @@ bool codeplug_set_zone(uint16_t index, const zone_t *z)
+ 	} else if (ok) {
+ 		slot = zone_slot[index];
+ 	}
++	if (ok) {
++		uint16_t priority = 0;
++		for (uint16_t i = 0; i < z->count; i++)
++			if (z->channels[i] == z->priority)
++				priority = z->priority;
++		if (zone_priority[slot] != priority) {
++			uint8_t value[2];
++			put16(value, priority);
++			uint16_t key = CODEPLUG_KEY_ZONE_PRIORITY + slot;
++			ok = priority ? codeplug_kv_set(key, value, sizeof value) : codeplug_kv_remove(key);
++			if (ok)
++				zone_priority[slot] = priority;
++		}
++	}
+ 	if (ok) {
+ 		memset(r, 0, sizeof(r));
+ 		put_name(r, z->name, ZONE_NAME_LEN);
+diff --git a/core/codeplug/codeplug.h b/core/codeplug/codeplug.h
+index a1c0458..f15d69a 100644
+--- a/core/codeplug/codeplug.h
++++ b/core/codeplug/codeplug.h
+@@ -108,6 +108,7 @@ typedef struct {
+ 	char name[CODEPLUG_NAME_LEN + 1];
+ 	uint16_t count;
+ 	uint16_t channels[CODEPLUG_ZONE_MAX];	// codeplug channel numbers, 1-based
++	uint16_t priority;	// saved member channel number, zero disables priority watch
+ } zone_t;
+ 
+ typedef enum { CODEPLUG_NONE, CODEPLUG_BUILTIN, CODEPLUG_OPENFW } codeplug_source_t;
+diff --git a/core/codeplug/codeplug_kv.h b/core/codeplug/codeplug_kv.h
+index ac22f04..385d671 100644
+--- a/core/codeplug/codeplug_kv.h
++++ b/core/codeplug/codeplug_kv.h
+@@ -38,6 +38,7 @@
+ #define CODEPLUG_KEY_TARGET	0x1000u		// call targets the contact record can't hold (0x1000-0x17FF)
+ #define CODEPLUG_KEY_TLIST	0x1800u		// receive lists of call targets (0x1800-0x18FF)
+ #define CODEPLUG_KEY_TRAFFIC	0x1900u		// traffic keys, each a system's (0x1900-0x1CFF)
++#define CODEPLUG_KEY_ZONE_PRIORITY 0x1E00u	// little-endian channel number, keyed by physical zone slot
+ #define CODEPLUG_KEY_ZONE_TAG	0x1D00u		// reserved: per-zone mode records, 0x1D00 + zone (0x1D00-0x1DFF)
+ 
+ // How a key's value is encoded (docs/spec/codeplug-settings.md 3.1): the encoding, never a width. A type is never
+diff --git a/core/codeplug/zone_edit.c b/core/codeplug/zone_edit.c
+index 4c35842..f2a6f61 100644
+--- a/core/codeplug/zone_edit.c
++++ b/core/codeplug/zone_edit.c
+@@ -317,6 +317,19 @@ static uint8_t last_result;
+ static zone_edit_result_t run(const zone_op_t *op, uint16_t *index)
+ {
+ 	switch (op->kind) {
++	case ZONE_OP_PRIORITY: {
++		storage_lock();
++		zone_edit_result_t result = load(op->zone);
++		if (result == ZONE_EDIT_OK && (zone_list_find(&work, op->from) < 0 ||
++		    (op->channel && op->channel != op->from)))
++			result = ZONE_EDIT_NO_CHANNEL;
++		if (result == ZONE_EDIT_OK && (op->channel || work.priority == op->from)) {
++			work.priority = op->channel;
++			result = write_back(op->zone);
++		}
++		storage_unlock();
++		return result;
++	}
+ 	case ZONE_OP_INSERT: return zone_edit_insert(op->zone, op->pos, op->channel);
+ 	case ZONE_OP_REMOVE: return zone_edit_remove(op->zone, op->pos);
+ 	case ZONE_OP_MOVE: return zone_edit_move(op->zone, op->pos, op->dir);
+diff --git a/core/codeplug/zone_edit.h b/core/codeplug/zone_edit.h
+index 390c81f..c7ab78c 100644
+--- a/core/codeplug/zone_edit.h
++++ b/core/codeplug/zone_edit.h
+@@ -57,7 +57,7 @@ zone_edit_result_t zone_edit_delete(uint16_t zone);
+ // One of the calls above as data, for a caller that hands the work to another task (the storage job)
+ typedef enum {
+ 	ZONE_OP_INSERT, ZONE_OP_REMOVE, ZONE_OP_MOVE, ZONE_OP_ADD_NEW, ZONE_OP_COPY, ZONE_OP_RENAME, ZONE_OP_DELETE,
+-	ZONE_OP_NEW,
++	ZONE_OP_NEW, ZONE_OP_PRIORITY,
+ } zone_op_kind_t;
+ 
+ typedef struct {
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 01d2819..92a9099 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -532,6 +532,9 @@ typedef struct {
+ #if CONFIG_DMR_ROAMING
+ 	radio_roam_view_t roam;
+ #endif
++#if CONFIG_P25 || CONFIG_NXDN
++	char air_src_name[CODEPLUG_NAME_LEN + 1];
++#endif
+ #if CONFIG_P25
+ 	radio_p25_view_t p25;	// P25 conventional (docs/spec/p25.md 7): the call heard, the engine's transmit state
+ #endif
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index ba99219..0563afb 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -5055,7 +5055,12 @@ static bool scan_step(radio_sm_t *sm, uint32_t now_ms)
+ 		vfo_set_hz(sm, hz);
+ 		tune(sm, now_ms);
+ 	} else {
+-		int pos = scan_next_pos(sc, sm->zone.count, scan_usable, sm);
++		int pos;
++		if (sc->peeking && !scan_pos_skipped(sc, sc->sweep_pos) && scan_usable(sc->sweep_pos, sm))
++			pos = sc->sweep_pos;
++		else
++			pos = scan_next_pos(sc, sm->zone.count, scan_usable, sm);
++		sc->peeking = false;
+ 		channel_t ch;
+ 		if (pos < 0 || !channel_read(sm->zone.channels[pos], &ch)) {
+ 			scan_stop(sm, false, now_ms);
+@@ -5172,9 +5177,21 @@ static void scan_start(radio_sm_t *sm, uint8_t kind, uint32_t lo_hz, uint32_t hi
+ 	sc->lo_hz = lo_hz;
+ 	sc->hi_hz = hi_hz;
+ 	scan_begin(sc, kind, &cfg, now_ms);
++	if (kind == SCAN_ZONE && sm->zone.count > 1 && sm->zone.priority) {
++		for (uint16_t i = 0; i < sm->zone.count; i++) {
++			if (sm->zone.channels[i] == sm->zone.priority && scan_usable(i, sm)) {
++				sc->priority_pos = i;
++				sc->cfg.priority = sc->watch = true;
++				sc->since_priority = SCAN_PRIORITY_EVERY; // check it immediately
++				break;
++			}
++		}
++	}
+ 	if (kind != SCAN_VFO) {
+ 		// Nothing to scan when no other channel qualifies
+ 		scan_t probe = *sc;
++		if (sc->watch && sc->priority_pos == sm->view.zone_pos)
++			probe.since_priority = 0;
+ 		int next = scan_next_pos(&probe, sm->zone.count, scan_usable, sm);
+ 		if (next < 0 || next == sm->view.zone_pos) {
+ 			scan_end(sc);
+@@ -5547,6 +5564,18 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ 	sc->cfg.carrier_hold_ms = dmr || air ? RADIO_SCAN_DMR_CARRIER_MS : 0;
+ 	if (sc->kind != SCAN_DUAL)
+ 		sc->cfg.delay_ms = sm->set.scan_delay_ms;
++	if (sc->watch) {
++		// The priority call lasts through carrier drop and the normal reply delay.
++		sc->cfg.resume = SCAN_RESUME_CARRIER;
++		if (sc->phase == SCAN_PH_HOLD && active && sm->view.zone_pos != sc->priority_pos &&
++		    now_ms - sc->tuned_ms >= 2000u && !scan_pos_skipped(sc, sc->priority_pos) &&
++		    scan_usable(sc->priority_pos, sm)) {
++			sc->since_priority = SCAN_PRIORITY_EVERY;
++			if (scan_step(sm, now_ms))
++				sc->peeking = true;
++			return;
++		}
++	}
+ 	uint8_t was = sc->phase;
+ 	switch (scan_poll(sc, now_ms, active, carrier, sync)) {
+ 	case SCAN_ACT_NEXT:
+@@ -7017,11 +7046,17 @@ static bool air_poll(radio_sm_t *sm)
+ #endif
+ #if CONFIG_NXDN
+ 	if (nxdn_now(sm)) {
+-		return radio_nxdn_poll(&sm->view.nxdn);
++		bool updated = radio_nxdn_poll(&sm->view.nxdn);
++		if (updated)
++			find_name(sm, sm->view.nxdn.src, false, sm->view.air_src_name);
++		return updated;
+ 	}
+ #endif
+ #if CONFIG_P25
+-	return radio_p25_poll(&sm->view.p25);
++	bool updated = radio_p25_poll(&sm->view.p25);
++	if (updated)
++		find_name(sm, sm->view.p25.src, false, sm->view.air_src_name);
++	return updated;
+ #else
+ 	return false;
+ #endif
+diff --git a/core/radio/scan.c b/core/radio/scan.c
+index 97f3012..6face45 100644
+--- a/core/radio/scan.c
++++ b/core/radio/scan.c
+@@ -25,6 +25,7 @@ void scan_begin(scan_t *s, uint8_t kind, const scan_cfg_t *cfg, uint32_t now_ms)
+ 	s->origin_vfo = origin_vfo;
+ 	s->lo_hz = lo;
+ 	s->hi_hz = hi;
++	s->priority_pos = origin_pos;
+ 	s->sweep_pos = origin_pos;
+ 	s->kind = kind;
+ 	s->cfg = *cfg;
+@@ -218,14 +219,14 @@ int scan_next_pos(scan_t *s, uint16_t count, scan_usable_fn usable, void *ctx)
+ 	if (count == 0) {
+ 		return -1;
+ 	}
+-	bool origin_ok = s->cfg.priority && s->origin_pos < count && pos_ok(s, s->origin_pos, usable, ctx);
+-	if (origin_ok && s->since_priority >= SCAN_PRIORITY_EVERY) {
++	bool priority_ok = s->cfg.priority && s->priority_pos < count && pos_ok(s, s->priority_pos, usable, ctx);
++	if (priority_ok && s->since_priority >= SCAN_PRIORITY_EVERY) {
+ 		s->since_priority = 0;
+-		return s->origin_pos;
++		return s->priority_pos;
+ 	}
+ 	for (uint16_t i = 1; i <= count; i++) {
+ 		uint16_t p = (uint16_t)((s->sweep_pos + i) % count);
+-		if (s->cfg.priority && p == s->origin_pos && count > 1) {
++		if (s->cfg.priority && p == s->priority_pos && count > 1) {
+ 			continue;	// visited by the priority revisits
+ 		}
+ 		if (pos_ok(s, p, usable, ctx)) {
+@@ -236,9 +237,9 @@ int scan_next_pos(scan_t *s, uint16_t count, scan_usable_fn usable, void *ctx)
+ 			return p;
+ 		}
+ 	}
+-	if (origin_ok) {
++	if (priority_ok) {
+ 		s->since_priority = 0;
+-		return s->origin_pos;	// priority on and the start channel is the only one left
++		return s->priority_pos;	// priority on and the start channel is the only one left
+ 	}
+ 	return -1;
+ }
+diff --git a/core/radio/scan.h b/core/radio/scan.h
+index a432934..67435a7 100644
+--- a/core/radio/scan.h
++++ b/core/radio/scan.h
+@@ -53,6 +53,9 @@ typedef struct {
+ 	uint16_t origin_pos;
+ 	uint32_t origin_hz;
+ 	bool origin_vfo;
++	uint16_t priority_pos;
++	bool watch;		// the zone has a designated priority channel
++	bool peeking;		// sweep_pos holds the interrupted channel
+ 	uint16_t sweep_pos;	// the zone sweep's last position (priority revisits don't move it)
+ 	uint8_t since_priority;	// stops since the start channel
+ 	// Nuisance delete: zone positions, or VFO frequencies, left out until the scan stops
+diff --git a/core/ui/ui_dual.c b/core/ui/ui_dual.c
+index 70e8625..93adc64 100644
+--- a/core/ui/ui_dual.c
++++ b/core/ui/ui_dual.c
+@@ -854,10 +854,22 @@ void ui_dual_key(void)
+ }
+ 
+ // "Joe Smith TG 91", with "Joe Smith" as the shorter alternate (font.h): the caller's name gives way last
+-static void caller_text(char *out, size_t len, bool dmr, uint32_t src, const char *name, uint32_t dst, bool group)
++static void caller_text(char *out, size_t len, uint8_t mode, uint32_t src, const char *name, uint32_t dst, bool group)
+ {
+ 	sbuf_t b;
+ 	sb_init(&b, out, len);
++	bool dmr = mode == RADIO_MODE_DMR;
++	if (!dmr && mode != RADIO_MODE_FM) {
++		sb_str(&b, ui_mode_name(mode));
++		if (src || name[0]) {
++			sb_chr(&b, ' ');
++			if (name[0])
++				sb_str(&b, name);
++			else
++				sb_u32(&b, src, 1);
++		}
++		return;
++	}
+ 	if (!dmr || (!src && !dst)) {
+ 		sb_str(&b, dmr ? TR(DUAL_VALUE_DMR_CALL, "DMR call") : TR(DUAL_VALUE_FM_SIGNAL, "FM signal"));
+ 		return;
+@@ -1171,7 +1183,26 @@ __attribute__((noinline)) bool ui_dual_tick(const radio_view_t *v, uint32_t now)
+ 				talk_back(d, i, now);
+ 		}
+ 		if (x->active) {
+-			caller_text(caller_buf, sizeof caller_buf, x->dmr, x->src, x->src_name, x->dst, x->group);
++			uint8_t mode = x->dmr ? RADIO_MODE_DMR : i == rx_tuned ? v->ch.mode : p->mode;
++			uint32_t src = x->dmr ? x->src : 0;
++			const char *name = x->dmr ? x->src_name : "";
++#if CONFIG_DSTAR
++			if (i == rx_tuned && mode == RADIO_MODE_DSTAR)
++				name = v->dstar.source;
++#endif
++#if CONFIG_P25
++			if (i == rx_tuned && mode == RADIO_MODE_P25) {
++				src = v->p25.src;
++				name = v->air_src_name;
++			}
++#endif
++#if CONFIG_NXDN
++			if (i == rx_tuned && mode == RADIO_MODE_NXDN) {
++				src = v->nxdn.src;
++				name = v->air_src_name;
++			}
++#endif
++			caller_text(caller_buf, sizeof caller_buf, mode, src, name, x->dst, x->group);
+ 			if (strcmp(caller_buf, p->caller) != 0) {
+ 				strcpy(p->caller, caller_buf);
+ 				dirty = true;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index d259e4c..a4bff21 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -4790,7 +4790,7 @@ enum { ZC_UP, ZC_DOWN, ZC_COPY, ZC_EDIT,
+ #if CONFIG_ZONE_SHARE
+ 	ZC_SEND,	// zone sharing (zone-share.md 7)
+ #endif
+-	ZC_REMOVE, ZC_COUNT };
++	ZC_REMOVE, ZC_PRIORITY, ZC_COUNT };
+ static char zc_name[CODEPLUG_NAME_LEN + 1];
+ 
+ static void zchan_enter(void)
+@@ -4814,9 +4814,12 @@ static void zchan_item(uint16_t i, ui_item_t *it)
+ #if CONFIG_ZONE_SHARE
+ 		[ZC_SEND] = TRN(SHARE_ROW_CHANNEL_TO, GLYPH_SHARE " Share channel to..."),
+ #endif
++		[ZC_PRIORITY] = TRN(ZONE_ROW_PRIORITY, "Set priority"),
+ 		[ZC_REMOVE] = TRN(ZONE_ROW_REMOVE_CHANNEL, "Remove from zone") };
+ 	str_copy(it->label, sizeof it->label, tr(names[i]));
+ 	item_num(it, (uint16_t)(i + 1u));
++	if (i == ZC_PRIORITY && ui_frame()->arg < ze_z.count && ze_z.channels[ui_frame()->arg] == ze_z.priority)
++		str_copy(it->label, sizeof it->label, TR(ZONE_ROW_CLEAR_PRIORITY, "Clear priority"));
+ 	if (i == ZC_REMOVE)
+ 		it->flags |= UI_ITEM_WARN;
+ #if CONFIG_ZONE_SHARE
+@@ -4873,6 +4876,14 @@ static void zchan_select(uint16_t i, bool hold)
+ 	} else if (i == ZC_SEND) {
+ 		share_send_to(ze_zone, pos, true, ze_z.name);
+ #endif
++	} else if (i == ZC_PRIORITY) {
++		zone_op_t *op = ze_op_new(ZONE_OP_PRIORITY, pos);
++		op->from = num;
++		op->channel = ze_z.priority == num ? 0 : num;
++		if (ze_post()) {
++			ze_z.priority = op->channel;
++			ui_pop();
++		}
+ 	} else if (i == ZC_REMOVE) {
+ 		ze_op_new(ZONE_OP_REMOVE, pos);
+ 		if (ze_post()) {
+@@ -4885,8 +4896,7 @@ static void zchan_select(uint16_t i, bool hold)
+ static const char *zchan_title(void) { return zc_name; }
+ 
+ static const ui_scr_def_t zchan_screen = {
+-	.name = "zchannel", .flags = SF_LIST | SF_NUMBERED, .hint = CONFIG_ZONE_SHARE ?
+-		TRN(HINT_1_6_PICK_BACK, "1-6 pick  Back") : TRN(HINT_1_5_PICK_BACK, "1-5 pick  Back"),
++	.name = "zchannel", .flags = SF_LIST | SF_NUMBERED, .hint = TRN(HINT_OK_CHOOSE_BACK_CANCELS, "OK choose  Back cancel"),
+ 	.count = zchan_count, .item = zchan_item, .select = zchan_select, .title = zchan_title, .enter = zchan_enter,
+ };
+ 
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 161b310..ec9e208 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -2543,6 +2543,7 @@ static void draw_dmr_call(const radio_view_t *v, const ui_state_t *s)
+ #if CONFIG_AIR
+ // A P25 or NXDN call coming in (air_call): whether one is heard now, and its fields
+ typedef struct {
++	const char *name;
+ 	bool played, enc, unit, des;
+ 	uint32_t src, dst;
+ } air_call_t;
+@@ -2556,6 +2557,7 @@ static bool air_call(const radio_view_t *v, air_call_t *c)
+ 		c->enc = (p->flags & RADIO_P25_ENC) != 0;
+ 		c->des = p->enc_alg == P25_ALGID_DES_OFB;
+ 		c->unit = (p->flags & RADIO_P25_UNIT) != 0;
++		c->name = v->air_src_name;
+ 		c->src = p->src;
+ 		c->dst = p->dst;
+ 		return true;
+@@ -2568,6 +2570,7 @@ static bool air_call(const radio_view_t *v, air_call_t *c)
+ 		c->enc = (n->flags & RADIO_NXDN_ENC) != 0;
+ 		c->des = false;
+ 		c->unit = (n->flags & RADIO_NXDN_UNIT) != 0;
++		c->name = v->air_src_name;
+ 		c->src = n->src;
+ 		c->dst = n->dst;
+ 		return true;
+@@ -2598,8 +2601,12 @@ static void air_call_line(const air_call_t *c, const font_t *f, int y)
+ 		if (c->enc)
+ 			sb_str(&b, c->des ? "DES-OFB " : "AES ");
+ 		if (with_id) {
+-			sb_str(&b, "ID ");
+-			sb_u32(&b, c->src, 1);
++			if (c->name[0]) {
++				sb_str(&b, c->name);
++			} else {
++				sb_str(&b, "ID ");
++				sb_u32(&b, c->src, 1);
++			}
+ 			sb_str(&b, " " GLYPH_ARROW " ");
+ 		}
+ 		if (c->unit) {
+@@ -2608,6 +2615,11 @@ static void air_call_line(const air_call_t *c, const font_t *f, int y)
+ 			sb_str(&b, "TG ");
+ 		}
+ 		sb_u32(&b, c->dst, 1);
++		if (with_id && c->name[0] && gfx_text_width(f, buf) > room) {
++			sb_init(&b, buf, sizeof buf);
++			sb_str(&b, c->name);
++			break;
++		}
+ 		if (gfx_text_width(f, buf) <= room)
+ 			break;
+ 	}
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index f83a203..016a566 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -68,6 +68,11 @@ tuned channel or frequency is the core view's as usual.
+   link's) watches the current channel and position `pos` of the current zone. The UI on top of it (A and B, the
+   screens, the keys) is in [dual-watch.md](../ux/dual-watch.md).
+ - **Priority** (zone scan): the start channel again after every 2 others.
++- **Zone priority watch**: a saved member overrides the start-channel priority. Zone records keep their existing
++  format. The RFKV key at 0x1E00 plus the physical zone slot stores the two-byte little-endian member channel number.
++  A held ordinary call is rechecked after a quiet priority visit. A matching priority call holds through carrier
++  drop and the reply delay. Cancel returns to the starting channel.
++
+ 
+ Each stop: VFO, zone and dual-watch scans use a 25 ms settle to ignore readings from the previous frequency.
+ Tools > Zone scan speed offers 25, 50, 75, 100, 150, 250 and 500 ms for empty channels. The default is 25 ms.
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index 5daf58f..7d1a81f 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -475,3 +475,11 @@ Either way you can type any frequency, 90.2 for example. In the air band **Auto*
+ 
+ Channels outside the radio's bands don't transmit ("Outside ..."). Receive-only channels show "RX only" as the talk
+ target.
++
++### Priority watch during a zone scan
++
++Open a zone, open the channel's actions, and select **Set priority**. Start a zone scan from any channel in that zone.
++The radio checks the saved channel first and again after every two ordinary stops. During another call it briefly
++retunes every two seconds. If the priority channel passes its usual receive filters, the scanner stays through the
++call and reply delay. A quiet check returns to the interrupted channel. A single receiver can briefly interrupt
++audio or miss a short transmission between checks. Select **Clear priority** on the same channel to disable it.
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 5a401d7..2abc7cd 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -909,6 +909,10 @@ bool codeplug_dmr_settings(codeplug_dmr_settings_t *out)
+ bool dmr_iddb_lookup(uint32_t id, char *out, size_t len)
+ {
+ 	iddb_lookups++;
++	if (id == 1001 || id == 2001) {
++		snprintf(out, len, "%s", id == 1001 ? "WX1P25" : "WX2NX");
++		return true;
++	}
+ 	if (id != 9995555) {
+ 		return false;
+ 	}
+@@ -7035,6 +7039,7 @@ static void test_p25_rx(void)
+ 	run(600);
+ 	CHECK(sm.view.state == RS_RX && (v->flags & (RADIO_P25_RX | RADIO_P25_PLAYED)) == (RADIO_P25_RX | RADIO_P25_PLAYED));
+ 	CHECK(!(v->flags & (RADIO_P25_ENC | RADIO_P25_UNIT | RADIO_P25_LATE)));
++	CHECK(strcmp(sm.view.air_src_name, "WX1P25") == 0);
+ 	CHECK(v->nac == P25_NAC_DEFAULT && v->src == 1001 && v->dst == 77);
+ 	CHECK(hw.led[LED_GREEN] && !hw.audio && radio_view_wakes(&sm.view));	// voice is PCM, not the FM speaker path
+ 	CHECK(aud.started);			// the voice stream plays it
+@@ -8878,6 +8883,7 @@ static void test_nxdn_rx(void)
+ 	run(1000);
+ 	CHECK(sm.view.state == RS_RX && hw.led[LED_GREEN]);
+ 	CHECK((v->flags & (RADIO_NXDN_RX | RADIO_NXDN_PLAYED)) == (RADIO_NXDN_RX | RADIO_NXDN_PLAYED));
++	CHECK(strcmp(sm.view.air_src_name, "WX2NX") == 0);
+ 	CHECK(v->src == 2001 && v->dst == 20 && v->ran == 1 && !(v->flags & (RADIO_NXDN_UNIT | RADIO_NXDN_ENC)));
+ 	CHECK(dec_in_order >= 30);
+ 	nxdn_engine_tx_stop(&nfar);
+diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
+index 8c000e2..a71931d 100644
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -1515,6 +1515,30 @@ static void test_zone_scan_dwell_setting(void)
+ 	req(RREQ_SCAN, RSCAN_STOP);
+ }
+ 
++static void test_zone_priority_watch(void)
++{
++	start();
++	sm.zone.priority = 2;	// Tone, independent of where scan starts
++	signal_on(0, 145500000, 30, no_tone);
++	req(RREQ_SCAN, RSCAN_ZONE);
++	CHECK(sm.view.zone_pos == 1);
++	run(500);
++	CHECK(sm.view.zone_pos == 4 && sm.scan.phase == SCAN_PH_HOLD);
++	for (int i = 0; i < 100 && !sm.scan.peeking; i++)
++		run(25);
++	CHECK(sm.scan.peeking && sm.view.zone_pos == 1);
++	run(150);
++	CHECK(sm.view.zone_pos == 4 && sm.scan.phase == SCAN_PH_HOLD);
++	signal_on(1, 146940000, 30, (subtone_t){ TONE_CTCSS, 1000 });
++	run(3000);
++	CHECK(sm.view.zone_pos == 1 && sm.scan.phase == SCAN_PH_HOLD);
++	hw.sig[1].hz = 0;
++	run(sm.set.scan_delay_ms + 500);
++	CHECK(sm.view.zone_pos == 4 && sm.scan.phase == SCAN_PH_HOLD);
++	req(RREQ_SCAN, RSCAN_CANCEL);
++	CHECK(sm.view.zone_pos == 0 && sm.scan.kind == SCAN_OFF);
++}
++
+ static void test_zone_scan_timing_options(void)
+ {
+ 	static const uint16_t options[] = { 25, 50, 75, 100, 150, 250, 500 };
+@@ -5086,6 +5110,7 @@ int main(void)
+ 	test_zone_scan();
+ 	test_scan_ptt_and_modes();
+ 	test_zone_scan_dwell_setting();
++	test_zone_priority_watch();
+ 	test_zone_scan_timing_options();
+ 	test_fast_dmr_scan();
+ #if CONFIG_TONE_SCAN
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 91a612e..abd0d6b 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -3235,6 +3235,8 @@ static bool check(const char *kv, char *err, size_t len)
+ 	else if (strcmp(key, "sel") == 0) snprintf(got, sizeof got, "%c", ui_st.dual.sel ? 'B' : 'A');
+ 	else if (strcmp(key, "rx") == 0) snprintf(got, sizeof got, "%c", "AB-"[ui_st.dual.rx > 1 ? 2 : ui_st.dual.rx]);
+ 	else if (strcmp(key, "last") == 0) snprintf(got, sizeof got, "%c", "AB-"[ui_st.dual.last > 1 ? 2 : ui_st.dual.last]);
++	else if (strcmp(key, "livecaller") == 0) snprintf(got, sizeof got, "%s", ui_st.dual.caller);
++	else if (strcmp(key, "histcaller") == 0) snprintf(got, sizeof got, "%s", ui_st.dual.hist[0].caller);
+ 	else if (strcmp(key, "calls") == 0) snprintf(got, sizeof got, "%u", ui_st.dual.calls);
+ #endif
+ 	else if (strcmp(key, "privacy") == 0) snprintf(got, sizeof got, "%u", view.dmr.privacy);
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 0e8e197..1c49271 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -322,6 +322,10 @@ static const flow_t flows[] = {
+ 	{ "11 nuisance skip", "ok 6 1", "ctx 1", "pos=4 scanning=1", 2, false },
+ 	{ "11 scan stop", "ok 6 1", "back", "scanning=0", 1, false },
+ 	// Dual watch (docs/ux/dual-watch.md): on in a few presses, PTT on the selected channel, the other one press away
++#if CONFIG_DSTAR
++	{ "D-STAR receive and activity history in Dual Watch", "dstar chkind:3,dstar quick 7 dlmode:dstar",
++	  "fmrx expect:livecaller=D-STAR fmrxend", "dual=1 calls=1 histcaller=D-STAR", 0, false },
++#endif
+ 	{ "11 dual watch: start, B the next channel", "", "quick 7", "dual=1 sel=A pos=3 bpos=4 screen=home", 2, false },
+ 	{ "Dual watch: retain A transmit privacy while tuned to B", "quick 7 ctx 3 5 ok tune:a cipher:ready",
+ 	  "tune:b cipher:missing", "dual=1 sel=A dualtxlock=10", 0, false },
+diff --git a/tests/host/zoneEditTest.c b/tests/host/zoneEditTest.c
+index 5d6a1a3..02b6aba 100644
+--- a/tests/host/zoneEditTest.c
++++ b/tests/host/zoneEditTest.c
+@@ -151,6 +151,11 @@ static void test_codeplug(void)
+ 	CHECK(named(0, "All channels") && holds(0, (const uint16_t[]){ 1, 2, 3, 4, 5, 6, 20, 21 }, 8));
+ 	CHECK(named(1, "Local") && holds(1, (const uint16_t[]){ 20, 1, 3 }, 3));
+ 
++	zone_op_t priority = { .kind = ZONE_OP_PRIORITY, .zone = 1, .from = 1, .channel = 1 };
++	CHECK(zone_edit_apply(&priority, NULL) == ZONE_EDIT_OK);
++	boot_again();
++	CHECK(codeplug_zone(1, &z) && z.priority == 1);
++	CHECK(codeplug_zone(0, &z) && z.priority == 0);
+ 	// Add, move, remove
+ 	uint32_t s0 = codeplug_serial();
+ 	CHECK(zone_edit_insert(1, 1, 21) == ZONE_EDIT_OK);
+@@ -164,6 +169,7 @@ static void test_codeplug(void)
+ 	CHECK(zone_edit_move(1, 4, -1) == ZONE_EDIT_OK && holds(1, (const uint16_t[]){ 21, 20, 1, 2, 3 }, 5));
+ 	CHECK(zone_edit_move(1, 4, 1) == ZONE_EDIT_EDGE && zone_edit_move(1, 0, -1) == ZONE_EDIT_EDGE);
+ 	CHECK(zone_edit_remove(1, 2) == ZONE_EDIT_OK && holds(1, (const uint16_t[]){ 21, 20, 2, 3 }, 4));
++	CHECK(codeplug_zone(1, &z) && z.priority == 0);
+ 	CHECK(zone_edit_remove(1, 4) == ZONE_EDIT_NO_CHANNEL);
+ 	CHECK(codeplug_channel(1, &c));		// removed from the zone only: the channel stays
+ 

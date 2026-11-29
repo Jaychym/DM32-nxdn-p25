@@ -1,0 +1,466 @@
+diff --git a/core/codeplug/codeplug.c b/core/codeplug/codeplug.c
+--- a/core/codeplug/codeplug.c
++++ b/core/codeplug/codeplug.c
+@@ -757,4 +757,36 @@
++static bool channel_coord(uint8_t hi, uint8_t mid, uint8_t lo, unsigned max, int32_t *out)
++{
++	uint32_t v = (uint32_t)hi << 16 | (uint32_t)mid << 8 | lo;
++	unsigned deg = (v >> 15) & 0xffu, frac = v & 0x7fffu;
++	if (deg > max || frac > 9999u || (deg == max && frac))
++		return false;
++	int32_t e7 = (int32_t)(deg * 10000000u + frac * 1000u);
++	*out = v & 0x800000u ? -e7 : e7;
++	return true;
++}
++
++bool codeplug_channel_location(uint16_t number, int32_t *lat, int32_t *lon)
++{
++	uint8_t r[CH_SIZE];
++	bool ok = false;
++	if (!lat || !lon)
++		return false;
++	storage_lock();
++	if (source == CODEPLUG_OPENFW && is_used(number) &&
++	    flash_read(channel_addr(number), r, sizeof r) && (r[CH_LFLAG1] & 0x08u)) {
++		int32_t a, b;
++		if (channel_coord(r[0x1d], r[0x1c], r[0x1a], 90, &a) &&
++		    channel_coord(r[0x24], r[0x1f], r[0x1e], 180, &b)) {
++			*lat = a;
++			*lon = b;
++			ok = true;
++		}
++	}
++	storage_unlock();
++	return ok;
++}
++
+ uint32_t codeplug_channel_errors(void)
+ {
+ 	return ch_errors;
+ }
+diff --git a/core/codeplug/codeplug.h b/core/codeplug/codeplug.h
+--- a/core/codeplug/codeplug.h
++++ b/core/codeplug/codeplug.h
+@@ -103,3 +103,5 @@
+ bool codeplug_channel(uint16_t number, channel_t *out);
++// Coordinates from the existing CPS location flag/fields, signed degrees x 1e7.
++bool codeplug_channel_location(uint16_t number, int32_t *lat, int32_t *lon);
+ // Reads of a used channel that failed (flash read or record decode), since start-up
+ uint32_t codeplug_channel_errors(void);
+diff --git a/core/aprs/aprs.h b/core/aprs/aprs.h
+--- a/core/aprs/aprs.h
++++ b/core/aprs/aprs.h
+@@ -213,2 +213,4 @@
++// Most recent received AX.25 frame, excluding FCS. Zero when absent or buffer too small.
++size_t aprs_last_frame(uint8_t *out, size_t max);
+ uint8_t aprs_station_count(void);
+ bool aprs_station(uint8_t i, aprs_station_t *out);	// 0 = most recent
+diff --git a/core/aprs/aprs_int.h b/core/aprs/aprs_int.h
+--- a/core/aprs/aprs_int.h
++++ b/core/aprs/aprs_int.h
+@@ -74,3 +74,5 @@
++	uint8_t last_frame[AX25_FRAME_MAX];
++	uint16_t last_frame_len;
+ 	aprs_station_t st[APRS_STATIONS];
+ 	uint8_t nst;
+ 	aprs_msg_t msgs[APRS_MESSAGES];
+diff --git a/core/aprs/aprs_ax25.c b/core/aprs/aprs_ax25.c
+--- a/core/aprs/aprs_ax25.c
++++ b/core/aprs/aprs_ax25.c
+@@ -780,4 +780,8 @@
+ 	LOCK();
+ 	aprs_s.now = now_ms;
++	if (frame && n && n <= sizeof aprs_s.last_frame) {
++		memcpy(aprs_s.last_frame, frame, n);
++		aprs_s.last_frame_len = (uint16_t)n;
++	}
+ 	if (!ok) {
+ 		aprs_s.v.rx_bad++;
+@@ -1147,3 +1151,15 @@
++size_t aprs_last_frame(uint8_t *out, size_t max)
++{
++	LOCK();
++	size_t n = aprs_s.last_frame_len;
++	if (!out || n > max)
++		n = 0;
++	else if (n)
++		memcpy(out, aprs_s.last_frame, n);
++	UNLOCK();
++	return n;
++}
++
+ bool aprs_station(uint8_t i, aprs_station_t *out)
+ {
+ 	LOCK();
+diff --git a/core/ui/ui_svc_aprs.h b/core/ui/ui_svc_aprs.h
+--- a/core/ui/ui_svc_aprs.h
++++ b/core/ui/ui_svc_aprs.h
+@@ -21,2 +21,4 @@
++size_t ui_svc_aprs_last_frame(uint8_t *out, size_t max);
++uint32_t ui_svc_gps_distance(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2);
+ uint8_t ui_svc_aprs_station_count(void);
+ bool ui_svc_aprs_station(uint8_t i, aprs_station_t *out);
+diff --git a/core/ui/ui_svc_aprs.c b/core/ui/ui_svc_aprs.c
+--- a/core/ui/ui_svc_aprs.c
++++ b/core/ui/ui_svc_aprs.c
+@@ -60,3 +60,13 @@
+ #if CONFIG_APRS_RX
++size_t ui_svc_aprs_last_frame(uint8_t *out, size_t max)
++{
++	return aprs_last_frame(out, max);
++}
++
++uint32_t ui_svc_gps_distance(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2)
++{
++	return aprs_distance_m(lat1, lon1, lat2, lon2);
++}
++
+ uint8_t ui_svc_aprs_station_count(void)
+ {
+diff --git a/core/ui/ui_aprs.c b/core/ui/ui_aprs.c
+--- a/core/ui/ui_aprs.c
++++ b/core/ui/ui_aprs.c
+@@ -36,2 +36,5 @@
++WEAK size_t ui_svc_aprs_last_frame(uint8_t *out, size_t max) { (void)out; (void)max; return 0; }
++WEAK uint32_t ui_svc_gps_distance(int32_t a, int32_t b, int32_t c, int32_t d)
++{ (void)a; (void)b; (void)c; (void)d; return UINT32_MAX; }
+ WEAK uint8_t ui_svc_aprs_station_count(void) { return 0; }
+ WEAK bool ui_svc_aprs_station(uint8_t i, aprs_station_t *out) { (void)i; (void)out; return false; }
+@@ -285,4 +288,10 @@
+ 	case AP_HEARD:
++#if CONFIG_APRS_RX
++		if (hold) {
++			ui_push(SCR_APRS_FRAME, 0);
++			return;
++		}
++#endif
+ 		if (!CONFIG_APRS_RX) {
+ 			ui_toast(TR(APRS_WHY_CANT_RECEIVE, "This radio can't receive APRS"));
+ 		} else {
+@@ -310,3 +319,84 @@
++// Full bytes are copied once; a new packet never changes the rows being inspected.
++#if CONFIG_APRS_RX
++static uint8_t frame_bytes[AX25_FRAME_MAX];
++static uint16_t frame_len;
++static uint8_t frame_addresses;
++
++static void frame_enter(void)
++{
++	frame_len = (uint16_t)ui_svc_aprs_last_frame(frame_bytes, sizeof frame_bytes);
++	frame_addresses = 0;
++	for (unsigned at = 0; at + 7u <= frame_len && frame_addresses < 10u; at += 7u) {
++		++frame_addresses;
++		if (frame_bytes[at + 6u] & 1u)
++			break;
++	}
++}
++
++static uint16_t frame_count(void)
++{
++	return 1u + frame_addresses + (frame_len + 3u) / 4u;
++}
++
++static const char *frame_body(void)
++{
++	static char t[48];
++	sbuf_t b;
++	sb_init(&b, t, sizeof t);
++	sb_u32(&b, frame_len, 1);
++	sb_str(&b, " bytes (no FCS)");
++	return t;
++}
++
++static void frame_item(uint16_t i, ui_item_t *it)
++{
++	sbuf_t l, v;
++	sb_init(&l, it->label, sizeof it->label);
++	sb_init(&v, it->value, sizeof it->value);
++	if (!i) {
++		sb_str(&l, TR(APRS_DIAG_REFRESH, "Refresh"));
++		return;
++	}
++	--i;
++	if (i < frame_addresses) {
++		sb_str(&l, i == 0 ? TR(APRS_DIAG_DEST, "Destination") :
++			i == 1 ? TR(APRS_DIAG_SOURCE, "Source") : TR(APRS_DIAG_DIGI, "Digipeater"));
++		if (i > 1) { sb_chr(&l, ' '); sb_u32(&l, i - 1u, 1); }
++		const uint8_t *p = frame_bytes + i * 7u;
++		for (unsigned j = 0; j < 6u; ++j) {
++			char c = (char)(p[j] >> 1);
++			if (c != ' ') sb_chr(&v, c >= '!' && c <= '~' ? c : '?');
++		}
++		unsigned ssid = (p[6] >> 1) & 15u;
++		if (ssid) { sb_chr(&v, '-'); sb_u32(&v, ssid, 1); }
++		if (i > 1 && (p[6] & 0x80u)) sb_chr(&v, '*');
++	} else {
++		unsigned at = (i - frame_addresses) * 4u;
++		sb_hex(&l, at, 3);
++		sb_chr(&l, ':');
++		for (unsigned j = 0; j < 4u && at + j < frame_len; ++j) {
++			uint8_t c = frame_bytes[at + j];
++			sb_chr(&l, ' ');
++			sb_hex(&l, c, 2);
++			sb_chr(&v, c >= 32 && c <= 126 ? (char)c : '.');
++		}
++	}
++	it->flags |= UI_ITEM_DIM;
++}
++
++static void frame_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	if (!i) { frame_enter(); ui_dirty(); }
++}
++
++const ui_scr_def_t ui_aprs_frame_screen = {
++	.name = "aprs-frame", .flags = SF_LIST | SF_FIELD, .prefix = TRN(APRS_DIAG_LAST_FRAME, "Last AX.25 frame"),
++	.hint = TRN(HINT_BACK, "Back"), .count = frame_count, .item = frame_item,
++	.body = frame_body, .enter = frame_enter, .select = frame_select,
++};
++#endif
++
+ // --- Stations heard (receive builds) ---
+ 
+ #if CONFIG_APRS_RX
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -51,3 +51,6 @@
+ #endif
+ extern const ui_scr_def_t ui_aprs_screen, ui_aprs_heard_screen, ui_aprs_station_screen;	// ui_aprs.c
++#if CONFIG_APRS_RX
++extern const ui_scr_def_t ui_aprs_frame_screen;
++#endif
+ #if CONFIG_POSITION
+@@ -6126,3 +6129,124 @@
++#if CONFIG_GPS && CONFIG_APRS_RX
++// Weak stand-in for host UI simulations, which do not link the flash codeplug.
++__attribute__((weak)) bool codeplug_channel_location(uint16_t n, int32_t *a, int32_t *b)
++{ (void)n; (void)a; (void)b; return false; }
++extern uint32_t ui_svc_gps_distance(int32_t, int32_t, int32_t, int32_t);
++
++#define NEARBY_MAX 16u
++typedef struct { uint32_t meters; uint16_t zone, pos, number; } nearby_result_t;
++static nearby_result_t nearby_results[NEARBY_MAX];
++static uint8_t nearby_n, nearby_range = 1;
++static bool nearby_all, nearby_fix;
++static const uint16_t nearby_km[] = { 25, 50, 100, 250, 500 };
++
++static void nearby_refresh(void)
++{
++	ui_position_t p;
++	nearby_n = 0;
++	nearby_fix = ui_svc_position(&p) && p.fix;
++	if (!nearby_fix)
++		return;
++	static zone_t z;
++	uint8_t seen[(CODEPLUG_CHANNELS_MAX + 7u) / 8u] = {0};
++	uint16_t zones = codeplug_zone_count();
++	uint16_t first = nearby_all ? 0 : ui_view()->zone_index;
++	uint16_t end = nearby_all ? zones : (uint16_t)(first + 1u);
++	for (uint16_t zi = first; zi < zones && zi < end; ++zi) {
++		if (!codeplug_zone(zi, &z))
++			continue;
++		for (uint16_t pos = 0; pos < z.count; ++pos) {
++			uint16_t n = z.channels[pos];
++			if (!n || n > CODEPLUG_CHANNELS_MAX)
++				continue;
++			unsigned bit = n - 1u;
++			if (seen[bit / 8u] & (1u << (bit % 8u)))
++				continue;
++			seen[bit / 8u] |= (uint8_t)(1u << (bit % 8u));
++			int32_t lat, lon;
++			if (!codeplug_channel_location(n, &lat, &lon))
++				continue;
++			uint32_t m = ui_svc_gps_distance(p.lat_e7, p.lon_e7, lat, lon);
++			if (m > (uint32_t)nearby_km[nearby_range] * 1000u)
++				continue;
++			unsigned at = 0;
++			while (at < nearby_n && nearby_results[at].meters <= m)
++				++at;
++			if (at >= NEARBY_MAX)
++				continue;
++			if (nearby_n < NEARBY_MAX) ++nearby_n;
++			for (unsigned j = nearby_n - 1u; j > at; --j)
++				nearby_results[j] = nearby_results[j - 1u];
++			nearby_results[at] = (nearby_result_t){ m, zi, pos, n };
++		}
++	}
++}
++
++static uint16_t nearby_count(void) { return 3u + nearby_n; }
++static const char *nearby_body(void)
++{
++	return !nearby_fix ? TR(NEARBY_NO_FIX, "Waiting for GPS fix") :
++		!nearby_n ? TR(NEARBY_NO_MATCH, "No located channels in range") :
++		TR(NEARBY_RESULT_HINT, "Nearest first; OK to select");
++}
++static void nearby_item(uint16_t i, ui_item_t *it)
++{
++	sbuf_t b;
++	sb_init(&b, it->value, sizeof it->value);
++	switch (i) {
++	case 0:
++		str_copy(it->label, sizeof it->label, TR(NEARBY_SCOPE, "Search scope"));
++		sb_str(&b, nearby_all ? TR(NEARBY_ALL, "All zones") : TR(NEARBY_ZONE, "Current zone"));
++		break;
++	case 1:
++		str_copy(it->label, sizeof it->label, TR(NEARBY_RADIUS, "Radius"));
++		sb_u32(&b, nearby_km[nearby_range], 1);
++		sb_str(&b, " km");
++		break;
++	case 2:
++		str_copy(it->label, sizeof it->label, TR(NEARBY_REFRESH, "Refresh"));
++		break;
++	default: {
++		const nearby_result_t *r = &nearby_results[i - 3u];
++		if (!codeplug_channel_name(r->number, it->label))
++			str_copy(it->label, sizeof it->label, "?");
++		sb_u32(&b, r->meters / 1000u, 1);
++		sb_chr(&b, '.');
++		sb_u32(&b, (r->meters % 1000u) / 100u, 1);
++		sb_str(&b, " km");
++		break;
++	}
++	}
++}
++static void nearby_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	if (i == 0) nearby_all = !nearby_all;
++	else if (i == 1) nearby_range = (uint8_t)((nearby_range + 1u) % (sizeof nearby_km / sizeof *nearby_km));
++	else if (i >= 3u) {
++		const radio_view_t *v = ui_view();
++		if (v->state == RS_TX || v->hotspot || v->scan)
++			return;
++		const nearby_result_t *r = &nearby_results[i - 3u];
++		static zone_t z;
++		if (!codeplug_zone(r->zone, &z) || r->pos >= z.count || z.channels[r->pos] != r->number) {
++			nearby_refresh(); ui_dirty(); return;
++		}
++		if (v->vfo) radio_req_vfo(false);
++		if (v->zone_index != r->zone) radio_req_zone(r->zone);
++		radio_req_zone_pos(r->pos);
++		ui_go_home();
++		return;
++	}
++	nearby_refresh();
++	ui_dirty();
++}
++static const ui_scr_def_t nearby_screen = {
++	.name = "nearby-repeaters", .flags = SF_LIST | SF_FIELD, .prefix = TRN(NEARBY_TITLE, "Nearby repeaters"),
++	.hint = TRN(HINT_BACK, "Back"), .body = nearby_body, .count = nearby_count,
++	.item = nearby_item, .select = nearby_select, .enter = nearby_refresh,
++};
++#endif
++
+ // ======================= Tools =======================
+ 
+ // Every tool keeps its number on every radio and build, so a key path (OK 6 7: Diagnostics; tests/hil/test_ui.py and the
+@@ -7290,4 +7414,12 @@
+ 	case T_CW: ui_push(SCR_MORSE, 0); break;
+ #endif
+-	case T_POSITION: ui_push(CONFIG_GPS_SKY ? SCR_GPS : SCR_INFO, INFO_POSITION); break;
++	case T_POSITION:
++#if CONFIG_GPS && CONFIG_APRS_RX
++		if (hold) {
++			ui_push(SCR_NEARBY_REPEATERS, 0);
++			break;
++		}
++#endif
++		ui_push(CONFIG_GPS_SKY ? SCR_GPS : SCR_INFO, INFO_POSITION);
++		break;
+ #if CONFIG_RSSI_GRAPH
+@@ -7667,2 +7799,8 @@
+ 	[SCR_APRS_STATION] = &ui_aprs_station_screen,
++#if CONFIG_APRS_RX
++	[SCR_APRS_FRAME] = &ui_aprs_frame_screen,
++#endif
++#if CONFIG_GPS && CONFIG_APRS_RX
++	[SCR_NEARBY_REPEATERS] = &nearby_screen,
++#endif
+ 	[SCR_ABOUT] = &about_screen,
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -65,4 +65,5 @@
+ 	SCR_SIGNAL_TOOLS,
+ #endif
++	SCR_NEARBY_REPEATERS, SCR_APRS_FRAME,
+ 	SCR_COUNT
+ } ui_scr_t;
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -1900,4 +1900,9 @@
+ 	cfg.rmo = ch->tx_hz != 0 && ch->rx_hz != ch->tx_hz && !ch->dmo;
++#if CONFIG_MONITOR_SCAN
++	// A monitor channel is RX only. Probe base-station and direct sync separately.
++	if (ch->vfo_digital & CODEPLUG_MONITOR_PROBE)
++		cfg.rmo = (ch->vfo_digital & 3u) == VFO_VARIANT_FIRST;
++#endif
+ #if CONFIG_SFR
+ 	// A user of a single frequency repeater: the inbound slot and its sync, the copies heard (sfr.md 4)
+ 	sfrConfig_t sc;
+@@ -9420,5 +9420,6 @@
+ static const monitor_probe_t monitor_probes[] = {
+ #if CONFIG_DMR
+-	{ MC_DMR, RADIO_MODE_DMR, 0, 660 },
++	{ MC_DMR, RADIO_MODE_DMR, VFO_VARIANT_FIRST, 660 },
++	{ MC_DMR, RADIO_MODE_DMR, VFO_VARIANT_SECOND, 660 },
+ #endif
+ #if CONFIG_P25
+@@ -9800,7 +9800,18 @@
+ 		if (v->caller.alias[0]) {
+ 			memcpy(out->source, v->caller.alias, sizeof out->source - 1u);
+ 			out->source[sizeof out->source - 1u] = '\0';
++		} else {
++			uint32_t id = v->caller.src;
++			char reversed[10];
++			unsigned n = 0;
++			do {
++				reversed[n++] = (char)('0' + id % 10u);
++				id /= 10u;
++			} while (id && n < sizeof reversed && n < sizeof out->source - 1u);
++			for (unsigned j = 0; j < n; ++j)
++				out->source[j] = reversed[n - 1u - j];
++			out->source[n] = '\0';
+ 		}
+ 		return MC_DMR;
+ 	}
+ #endif
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1610,4 +1610,13 @@
+ 	case QT_TONE: {
++#if CONFIG_NXDN
++		if (view->vfo && view->ch.mode == RADIO_MODE_NXDN) {
++			uint8_t to = (view->nxdn.flags & RADIO_NXDN_9600) ?
++				VFO_VARIANT_FIRST : VFO_VARIANT_SECOND;
++			if (!ui_svc_vfo_mode(RADIO_MODE_NXDN, to))
++				ui_toast(TR(WHY_NOT_IN_BUILD, "Not in this build"));
++			break;
++		}
++#endif
+ 		bool same = view->ch.tx_tone.type == view->ch.rx_tone.type &&
+ 			(view->ch.tx_tone.type == TONE_NONE || view->ch.tx_tone.value == view->ch.rx_tone.value);
+ 		ui_st.tone_target = same ? RADIO_TONE_BOTH : RADIO_TONE_TX;
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -4110,4 +4110,14 @@
+ 	case QT_TONE: {
++#if CONFIG_NXDN
++		if (v->vfo && v->ch.mode == RADIO_MODE_NXDN) {
++			sbuf_t lb;
++			sb_init(&lb, label, label_len);
++			sb_chr(&lb, (char)('1' + tile));
++			sb_str(&lb, TR(QUICK_NXDN_RATE, "NXDN rate"));
++			sb_str(&b, v->nxdn.flags & RADIO_NXDN_9600 ? "NXDN96" : "NXDN48");
++			return true;
++		}
++#endif
+ 		if (!CONFIG_SUBTONE)
+ 			return false;
+ 		if (editing && s->tone_target != RADIO_TONE_BOTH) {

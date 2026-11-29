@@ -1,0 +1,368 @@
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -710,3 +710,5 @@
+ bool radio_req_monitor_scan_start(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz, int16_t threshold_dbm, uint8_t filter);
++// Ordered, bounded list; a nonzero mask restricts protocol probes. Receive-only.
++bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask);
+ void radio_req_monitor_scan(uint8_t cmd);
+ #endif
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -680,3 +680,4 @@
+ 	uint32_t monitor_probe_ms, monitor_clock;
++	uint32_t monitor_hold_clear_ms;
+ 	uint16_t monitor_saved_number;
+ 	uint8_t monitor_probe, monitor_fm_polls;
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -7200,6 +7200,38 @@
+-static void ptt_down(radio_sm_t *sm, uint32_t now_ms)
+-{
+-	if (sm->ptt) {
+-		return;
+-	}
++#if CONFIG_SCAN && CONFIG_DUAL_WATCH && (CONFIG_P25 || CONFIG_YSF)
++// On same-frequency P25/FM or YSF/FM memory pairs, do not key the selected
++// digital pane over an analog call the single receiver has already observed.
++static bool mixed_dual_busy(const radio_sm_t *sm)
++{
++	if (!dual_running(sm) || sm->dual[sm->dual_sel].vfo || sm->dual[!sm->dual_sel].vfo)
++		return false;
++	static zone_t z;
++	channel_t a, b;
++	if (!dual_read(sm, &sm->dual[sm->dual_sel], &z, &a) ||
++	    !dual_read(sm, &sm->dual[!sm->dual_sel], &z, &b) ||
++	    (a.mode != RADIO_MODE_P25 && a.mode != RADIO_MODE_YSF) ||
++	    b.mode != RADIO_MODE_FM || a.rx_hz != b.rx_hz)
++		return false;
++	if (sm->view.dual_busy & (1u << !sm->dual_sel))
++		return true;
++	if (dual_here(sm, !sm->dual_sel) && sm->view.ch.mode == RADIO_MODE_FM) {
++		radio_status_t st;
++		board.radio->status(&st);
++		return st.carrier || (st.rssi_dbm < 0 && st.rssi_dbm >= -105 &&
++				      st.noise < RADIO_SQL_OPEN_L1 - 12);
++	}
++	return false;
++}
++#endif
++
++static void ptt_down(radio_sm_t *sm, uint32_t now_ms)
++{
++	if (sm->ptt) {
++		return;
++	}
++#if CONFIG_SCAN && CONFIG_DUAL_WATCH && (CONFIG_P25 || CONFIG_YSF)
++	if (mixed_dual_busy(sm)) {
++		beep(sm, BEEP_TX_DENY);
++		return;
++	}
++#endif
+ #if CONFIG_DMR_TRUNK
+@@ -9800,3 +9832,4 @@
+ 	monitor_metadata_clear(&sm->view.monitor_scan);
+ 	sm->view.monitor_scan.rssi_dbm = -160;
++	sm->monitor_hold_clear_ms = 0;
+ 	if (!monitor_tune_profile(sm, hz, NULL))
+@@ -9815,3 +9848,3 @@
+-		if (!monitor_mode_ready(p))
++		if (!monitor_mode_ready(p) || (cfg->probe_mask && !(cfg->probe_mask & (1u << p->mode))))
+ 			continue;
+ 		if (p->mode == MC_CW && !(cfg->filter & MC_MORSE))
+@@ -9855,3 +9888,4 @@
+-		if (!monitor_mode_ready(p) || (p->mode == MC_CW && !(cfg.filter & MC_MORSE)))
++		if (!monitor_mode_ready(p) || (p->mode == MC_CW && !(cfg.filter & MC_MORSE)) ||
++		    (cfg.probe_mask && !(cfg.probe_mask & (1u << p->mode))))
+ 			continue;
+ 		cfg.enabled |= (uint16_t)(1u << p->mode);
+@@ -10000,3 +10034,14 @@
+ 	if (scan->state == MC_HELD) {
++		if (scan->cfg.auto_resume) {
++			bool present = st.rssi_dbm < 0 && st.rssi_dbm >= scan->cfg.threshold;
++			if (present)
++				sm->monitor_hold_clear_ms = 0;
++			else if (!sm->monitor_hold_clear_ms)
++				sm->monitor_hold_clear_ms = now_ms | 1u;
++			else if (now_ms - sm->monitor_hold_clear_ms >= 1500u) {
++				monitor_command(sm, RADIO_MONITOR_RESUME, now_ms);
++				return;
++			}
++		}
+ 		if (sm->view.ch.mode == RADIO_MODE_FM)
+ 			board.radio->audio(scan->mode != MC_CW && st.rssi_dbm < 0 && st.rssi_dbm >= scan->cfg.threshold);
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -530,3 +530,30 @@
++bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask)
++{
++	if (!requests || !view_lock || !hz || !count || count > MC_LIST_MAX)
++		return false;
++	xSemaphoreTake(view_lock, portMAX_DELAY);
++	bool sent = false;
++	if (!monitor_start_pending) {
++		static const radio_req_t req = { .type = RREQ_MONITOR_SCAN_START };
++		pending_monitor = (struct mc_cfg){ .lo = UINT32_MAX, .step = 10u,
++			.threshold = -105, .filter = MC_BOTH, .probe_mask = mask, .auto_resume = true };
++		for (unsigned i = 0; i < count; ++i) {
++			uint32_t f = hz[i];
++			if (!f) continue;
++			bool duplicate = false;
++			for (unsigned j = 0; j < pending_monitor.list_count; ++j)
++				if (pending_monitor.list[j] == f) duplicate = true;
++			if (duplicate) continue;
++			pending_monitor.list[pending_monitor.list_count++] = f;
++			if (f < pending_monitor.lo) pending_monitor.lo = f;
++			if (f > pending_monitor.hi) pending_monitor.hi = f;
++		}
++		if (pending_monitor.list_count)
++			sent = monitor_start_pending = send(&req, 0);
++	}
++	xSemaphoreGive(view_lock);
++	return sent;
++}
+ void radio_req_monitor_scan(uint8_t cmd) { post(RREQ_MONITOR_SCAN, cmd, pdMS_TO_TICKS(50)); }
+ #endif
+ void radio_req_monitor_held_up(void) { post(RREQ_MONITOR, 2, pdMS_TO_TICKS(50)); }
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -7180,69 +7180,152 @@
+-static uint16_t nearby_count(void) { return 3u + nearby_n; }
+-static const char *nearby_body(void)
+-{
+-	return !nearby_fix ? TR(NEARBY_NO_FIX, "Waiting for GPS fix") :
+-		!nearby_n ? TR(NEARBY_NO_MATCH, "No located channels in range") :
+-		TR(NEARBY_RESULT_HINT, "Nearest first; OK to select");
+-}
+-static void nearby_item(uint16_t i, ui_item_t *it)
+-{
+-	sbuf_t b;
+-	sb_init(&b, it->value, sizeof it->value);
+-	switch (i) {
+-	case 0:
+-		str_copy(it->label, sizeof it->label, TR(NEARBY_SCOPE, "Search scope"));
+-		sb_str(&b, nearby_all ? TR(NEARBY_ALL, "All zones") : TR(NEARBY_ZONE, "Current zone"));
+-		break;
+-	case 1:
+-		str_copy(it->label, sizeof it->label, TR(NEARBY_RADIUS, "Radius"));
+-		sb_u32(&b, nearby_km[nearby_range], 1);
+-		sb_str(&b, " km");
+-		break;
+-	case 2:
+-		str_copy(it->label, sizeof it->label, TR(NEARBY_REFRESH, "Refresh"));
+-		break;
+-	default: {
+-		const nearby_result_t *r = &nearby_results[i - 3u];
+-		if (!codeplug_channel_name(r->number, it->label))
+-			str_copy(it->label, sizeof it->label, "?");
+-		sb_u32(&b, r->meters / 1000u, 1);
+-		sb_chr(&b, '.');
+-		sb_u32(&b, (r->meters % 1000u) / 100u, 1);
+-		sb_str(&b, " km");
+-		break;
+-	}
+-	}
+-}
+-static void nearby_select(uint16_t i, bool hold)
+-{
+-	(void)hold;
+-	if (i == 0) nearby_all = !nearby_all;
+-	else if (i == 1) nearby_range = (uint8_t)((nearby_range + 1u) % (sizeof nearby_km / sizeof *nearby_km));
+-	else if (i >= 3u) {
+-		const radio_view_t *v = ui_view();
+-		if (v->state == RS_TX || v->hotspot || v->scan)
+-			return;
+-		const nearby_result_t *r = &nearby_results[i - 3u];
+-		static zone_t z;
+-		if (!codeplug_zone(r->zone, &z) || r->pos >= z.count || z.channels[r->pos] != r->number) {
+-			nearby_refresh(); ui_dirty(); return;
+-		}
+-		if (v->vfo) radio_req_vfo(false);
+-		if (v->zone_index != r->zone) radio_req_zone(r->zone);
+-		radio_req_zone_pos(r->pos);
+-		ui_go_home();
+-		return;
+-	}
+-	nearby_refresh();
+-	ui_dirty();
+-}
+-static const ui_scr_def_t nearby_screen = {
+-	.name = "nearby-repeaters", .flags = SF_LIST | SF_FIELD, .prefix = TRN(NEARBY_TITLE, "Nearby repeaters"),
+-	.hint = TRN(HINT_BACK, "Back"), .body = nearby_body, .count = nearby_count,
+-	.item = nearby_item, .select = nearby_select, .enter = nearby_refresh,
+-};
++#if CONFIG_MONITOR_SCAN
++#define NEARBY_ROWS 4u
++static void nearby_scan(void)
++{
++	uint32_t hz[MC_LIST_MAX];
++	uint8_t n = 0;
++	const radio_view_t *v = ui_view();
++	if (v->state != RS_IDLE || v->hotspot || v->scan) {
++		ui_toast(TR(MSCAN_START_FAILED, "Sweep couldn't start"));
++		return;
++	}
++	nearby_refresh();
++	for (unsigned i = 0; i < nearby_n && n < MC_LIST_MAX; ++i) {
++		channel_t ch;
++		if (!codeplug_channel(nearby_results[i].number, &ch) || !ch.rx_hz)
++			continue;
++		bool duplicate = false;
++		for (unsigned j = 0; j < n; ++j)
++			if (hz[j] == ch.rx_hz) duplicate = true;
++		if (!duplicate) hz[n++] = ch.rx_hz;
++	}
++	if (n && radio_req_monitor_scan_list(hz, n, 0))
++		ui_push(SCR_MONITOR_SCAN, 0);
++	else
++		ui_toast(TR(MSCAN_START_FAILED, "Sweep couldn't start"));
++}
++#else
++#define NEARBY_ROWS 3u
++#endif
++static uint16_t nearby_count(void) { return NEARBY_ROWS + nearby_n; }
++static const char *nearby_body(void)
++{
++	return !nearby_fix ? TR(NEARBY_NO_FIX, "Waiting for GPS fix") :
++		!nearby_n ? TR(NEARBY_NO_MATCH, "No located channels in range") :
++		TR(NEARBY_RESULT_HINT, "Nearest first; OK to select");
++}
++static void nearby_item(uint16_t i, ui_item_t *it)
++{
++	sbuf_t b;
++	sb_init(&b, it->value, sizeof it->value);
++	switch (i) {
++	case 0:
++		str_copy(it->label, sizeof it->label, TR(NEARBY_SCOPE, "Search scope"));
++		sb_str(&b, nearby_all ? TR(NEARBY_ALL, "All zones") : TR(NEARBY_ZONE, "Current zone"));
++		break;
++	case 1:
++		str_copy(it->label, sizeof it->label, TR(NEARBY_RADIUS, "Radius"));
++		sb_u32(&b, nearby_km[nearby_range], 1);
++		sb_str(&b, " km");
++		break;
++	case 2:
++		str_copy(it->label, sizeof it->label, TR(NEARBY_REFRESH, "Refresh"));
++		break;
++#if CONFIG_MONITOR_SCAN
++	case 3:
++		str_copy(it->label, sizeof it->label, TR(NEARBY_SCAN, "Scan nearby (RX only)"));
++		if (!nearby_n) it->flags |= UI_ITEM_DIM;
++		break;
++#endif
++	default: {
++		const nearby_result_t *r = &nearby_results[i - NEARBY_ROWS];
++		if (!codeplug_channel_name(r->number, it->label))
++			str_copy(it->label, sizeof it->label, "?");
++		sb_u32(&b, r->meters / 1000u, 1);
++		sb_chr(&b, '.');
++		sb_u32(&b, (r->meters % 1000u) / 100u, 1);
++		sb_str(&b, " km");
++		break;
++	}
++	}
++}
++static void nearby_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	if (i == 0) nearby_all = !nearby_all;
++	else if (i == 1) nearby_range = (uint8_t)((nearby_range + 1u) % (sizeof nearby_km / sizeof *nearby_km));
++#if CONFIG_MONITOR_SCAN
++	else if (i == 3u) { nearby_scan(); return; }
++#endif
++	else if (i >= NEARBY_ROWS) {
++		const radio_view_t *v = ui_view();
++		if (v->state == RS_TX || v->hotspot || v->scan)
++			return;
++		const nearby_result_t *r = &nearby_results[i - NEARBY_ROWS];
++		static zone_t z;
++		if (!codeplug_zone(r->zone, &z) || r->pos >= z.count || z.channels[r->pos] != r->number) {
++			nearby_refresh(); ui_dirty(); return;
++		}
++		if (v->vfo) radio_req_vfo(false);
++		if (v->zone_index != r->zone) radio_req_zone(r->zone);
++		radio_req_zone_pos(r->pos);
++		ui_go_home();
++		return;
++	}
++	nearby_refresh();
++	ui_dirty();
++}
++static const ui_scr_def_t nearby_screen = {
++	.name = "nearby-repeaters", .flags = SF_LIST | SF_FIELD, .prefix = TRN(NEARBY_TITLE, "Nearby repeaters"),
++	.hint = TRN(HINT_BACK, "Back"), .body = nearby_body, .count = nearby_count,
++	.item = nearby_item, .select = nearby_select, .enter = nearby_refresh,
++};
++#endif
++
++#if CONFIG_MONITOR_SCAN
++static bool mixed_rx_start(void)
++{
++	const radio_view_t *v = ui_view();
++	uint16_t mask;
++	if (v->ch.mode == RADIO_MODE_P25) mask = (1u << MC_P25) | (1u << MC_FM);
++	else if (v->ch.mode == RADIO_MODE_YSF) mask = (1u << MC_YSF) | (1u << MC_FM);
++	else return false;
++	if (v->state != RS_IDLE || v->hotspot || v->scan) {
++		ui_toast(TR(MSCAN_START_FAILED, "Sweep couldn't start"));
++		return true;
++	}
++#if CONFIG_DUAL_WATCH
++	// Prefer a real FM companion memory, keeping the selected digital pane for PTT.
++	if (!v->vfo) {
++		static zone_t z;
++		uint16_t zones = codeplug_zone_count();
++		for (uint16_t off = 0; off < zones; ++off) {
++			uint16_t zi = (uint16_t)((v->zone_index + off) % zones);
++			if (!codeplug_zone(zi, &z)) continue;
++			for (uint16_t pos = 0; pos < z.count; ++pos) {
++				channel_t ch;
++				if (!codeplug_channel(z.channels[pos], &ch) ||
++				    ch.mode != RADIO_MODE_FM || ch.rx_hz != v->ch.rx_hz)
++					continue;
++				ui_dual_ref_t b = { false, zi, pos };
++				if (ui_dual_start(&b)) {
++					ui_go_home();
++					return true;
++				}
++			}
++		}
++	}
++#endif
++	// VFO or no companion memory: the receiver probes only this digital family and FM.
++	// Monitor's interlock prevents all RF TX while this fallback owns the receiver.
++	uint32_t hz = v->ch.rx_hz;
++	if (radio_req_monitor_scan_list(&hz, 1, mask))
++		ui_push(SCR_MONITOR_SCAN, 0);
++	else
++		ui_toast(TR(MSCAN_START_FAILED, "Sweep couldn't start"));
++	return true;
++}
+ #endif
+ 
+ // ======================= Tools =======================
+ 
+ // Every tool keeps its number on every radio and build, so a key path (OK 6 7: Diagnostics; tests/hil/test_ui.py and the
+@@ -7540,3 +7623,6 @@
+ 	case T_SCAN:
++#if CONFIG_MONITOR_SCAN
++		if (hold && mixed_rx_start()) break;
++#endif
+ 		if (!(feats() & UI_FEAT_SCAN)) {
+ 			ui_toast(TR(WHY_SCAN_NOT_IN_BUILD, "Scan: not in this build"));
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1900,3 +1900,8 @@
++bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask)
++{
++	(void)mask;
++	return hz && count && radio_req_monitor_scan_start(hz[0], hz[0], 6250, -105, 3);
++}
+ void radio_req_monitor_scan(uint8_t command)
+ {
+ 	radio_monitor_view_t *m = &view.monitor_scan;

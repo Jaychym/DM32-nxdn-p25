@@ -5,12 +5,12 @@ diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
  #define RADIO_POLL_MS		25	// status poll and squelch period
 +#define RADIO_TURBO_SCAN_MS	20u	// experimental shortest zone scan visit
  #define RADIO_RETUNE_SETTLE_MS	400	// RREQ_RETUNE: tune once the reference trim has held this long
-@@ -380,3 +380,4 @@
+@@ -380,3 +381,4 @@
  #if CONFIG_SCAN
  	scan_t scan;
 +	bool turbo_scan;	// enabled by the hardware radio task; host tests opt in explicitly
  	radio_dual_ref_t dual[2];	// SCAN_DUAL: the two channels
-@@ -540,3 +540,20 @@
+@@ -540,3 +542,20 @@
  } radio_sm_t;
  
 +// Only accelerate empty-channel visits at the existing fastest zone setting.
@@ -19,7 +19,7 @@ diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
 +{
 +#if CONFIG_SCAN
 +	return sm->turbo_scan && sm->scan.kind == SCAN_ZONE && sm->scan.phase == SCAN_PH_LISTEN &&
-+	       sm->set.zone_scan_dwell_ms == RADIO_ZONE_SCAN_DWELL_MIN_MS &&
++	       sm->set.zone_scan_dwell_ms == RADIO_ZONE_SCAN_DWELL_MIN_MS && !sm->scan.watch &&
 +	       !sm->view.am && !sm->view.bcast && !sm->view.monitor && !sm->ptt && !sm->hotspot &&
 +	       sm->view.state != RS_TX && sm->view.state != RS_TX_DENIED &&
 +	       (sm->view.ch.mode == RADIO_MODE_FM || sm->view.ch.mode == RADIO_MODE_P25 ||
@@ -41,12 +41,12 @@ diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
 +	// Restore the normal settle before sampling a DMR or other non-turbo stop.
 +	sc->cfg.settle_ms = fast ? RADIO_TURBO_SCAN_MS : RADIO_SCAN_ZONE_SETTLE_MS;
  	bool carrier = scan_carrier_heard(sm, st, now_ms);
-@@ -5250,3 +5250,5 @@
+@@ -5250,3 +5253,5 @@
  		uint16_t dwell = sc->kind == SCAN_ZONE ? sm->set.zone_scan_dwell_ms : sm->set.scan_dwell_ms;
 +		if (fast)
 +			dwell = RADIO_TURBO_SCAN_MS;
- 		// DMR's idle slot lasts 30 ms. Two 25 ms polls can both fall in it; three polls cannot.
- 		if (dmr && dwell < RADIO_SCAN_DMR_DWELL_MS)
+ 		if (dmr && dwell < RADIO_SCAN_DMR_FALLBACK_MS) {
+ 			uint32_t age = now_ms - sc->tuned_ms;
 diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
 --- a/core/radio/radio_task.c
 +++ b/core/radio/radio_task.c
@@ -56,7 +56,7 @@ diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
 +	shared_view.scan_steps = sm.scan.steps;
 +#endif
  	shared_serial = sm.serial;
-@@ -235,3 +235,7 @@
+@@ -235,3 +238,7 @@
 -			next_poll = radio_deadline_advance(next_poll, period, xTaskGetTickCount());
 +			// Keep a complete interval after an overrun; choose the interval for the newly tuned channel.
 +			TickType_t next_period = radio_sm_scan_fast(&sm) ? pdMS_TO_TICKS(RADIO_TURBO_SCAN_MS) : period;
@@ -65,7 +65,7 @@ diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
 +			next_poll = radio_deadline_advance(next_poll, next_period, xTaskGetTickCount());
  		}
  		publish();
-@@ -400,3 +400,6 @@
+@@ -400,3 +407,6 @@
  	radio_sm_init(&sm, hal_millis());
 +#if CONFIG_SCAN
 +	sm.turbo_scan = true;
@@ -111,10 +111,11 @@ diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
 +	req(RREQ_SCAN, RSCAN_STOP);
 +}
 +
- static void test_vfo_scan(void)
+ static void test_scan_boundaries_and_leds(void)
  {
  	start();
-@@ -4000,2 +4000,3 @@
+@@ -4000,3 +4020,4 @@
  	test_zone_scan_timing_options();
+ 	test_fast_dmr_scan();
 +	test_turbo_scan_timing();
- 	test_vfo_scan();
+ #if CONFIG_TONE_SCAN

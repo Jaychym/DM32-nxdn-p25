@@ -1,0 +1,274 @@
+diff --git a/core/aprs/aprs.h b/core/aprs/aprs.h
+--- a/core/aprs/aprs.h
++++ b/core/aprs/aprs.h
+@@ -155,3 +155,4 @@
+ 	uint32_t rx_hz;		// on this frequency: APRS receive runs only on the APRS frequency
++	bool sonde_rx;		// receive-only FM memory in the meteorological band
+ 	bool on_dmr;		// the channel is DMR with the call stack running (digital positions can go out)
+ 	uint32_t own_dmr_id;
+@@ -190,3 +191,6 @@
+ #define APRS_SCOPE_SAMPLES 64u
++#include "aprs/imet.h"
++// Last iMet telemetry and the frequency on which it was received.
++bool aprs_sonde_snapshot(imet_view_t *out, uint32_t *hz, bool *active);
+ // Latest consecutive 8 kHz demodulator input samples, copied atomically.
+ bool aprs_scope_snapshot(int16_t out[APRS_SCOPE_SAMPLES], uint32_t *seq, uint32_t *stamp);
+diff --git a/core/aprs/aprs_int.h b/core/aprs/aprs_int.h
+--- a/core/aprs/aprs_int.h
++++ b/core/aprs/aprs_int.h
+@@ -83,3 +83,6 @@
+ 	uint32_t scope_seq, scope_stamp;
+ 	uint8_t scope_count;
++	imet_decoder_t sonde;
++	uint32_t sonde_hz;
++	bool sonde_running;
+ 	uint32_t rx_start_fails, rx_retry_ms;	// starts the board refused; the next try (RX_RETRY_MS later)
+diff --git a/core/aprs/aprs_ax25.c b/core/aprs/aprs_ax25.c
+--- a/core/aprs/aprs_ax25.c
++++ b/core/aprs/aprs_ax25.c
+@@ -850,3 +850,15 @@
++bool aprs_sonde_snapshot(imet_view_t *out, uint32_t *hz, bool *active)
++{
++	if (!out || !hz || !active)
++		return false;
++	LOCK();
++	*out = aprs_s.sonde.view;
++	*hz = aprs_s.sonde_hz;
++	*active = aprs_s.sonde_running && aprs_s.rx_running;
++	UNLOCK();
++	return *hz != 0;
++}
++
+ bool aprs_scope_snapshot(int16_t out[APRS_SCOPE_SAMPLES], uint32_t *seq, uint32_t *stamp)
+ {
+ 	if (!out || !seq || !stamp)
+@@ -950,5 +962,9 @@
+ 	}
+ 	aprs_s.rx_running = false;
++	LOCK();
++	aprs_s.sonde_running = false;
++	aprs_s.scope_count = 0;
++	UNLOCK();
+ }
+ 
+ // The receive path: on while receiving FM with the setting on (radio task, outside the lock)
+@@ -970,3 +986,9 @@
+ 	bool own = rx_by_board();
+-	bool want = r->fm_rx && r->rx_hz != 0 && r->rx_hz == aprs_rx_freq() && (own || rx_by_stream());
++	bool sonde = r->sonde_rx && r->fm_rx && r->rx_hz >= 400150000u && r->rx_hz <= 406000000u &&
++		     (own ? h->rx_rate_hz == 8000u : rx_by_stream());
++	bool want = sonde || (r->fm_rx && r->rx_hz != 0 &&
++			     r->rx_hz == aprs_rx_freq() && (own || rx_by_stream()));
++	if (aprs_s.rx_running && (aprs_s.sonde_running != sonde ||
++	    (sonde && aprs_s.sonde_hz != r->rx_hz)))
++		aprs_rx_stop();
+ 	if (!want) {
+@@ -985,3 +1006,10 @@
+ 		aprs_s.rx_peak = 0;
+-		aprs_s.rx_running = afsk_demod_init(&aprs_s.demod, own ? h->rx_rate_hz : 8000u, demod_frame, NULL);
++		if (sonde) {
++			LOCK();
++			imet_init(&aprs_s.sonde);
++			aprs_s.sonde_hz = r->rx_hz;
++			aprs_s.scope_count = 0;
++			UNLOCK();
++		}
++		aprs_s.rx_running = sonde || afsk_demod_init(&aprs_s.demod, own ? h->rx_rate_hz : 8000u, demod_frame, NULL);
+ 		if (aprs_s.rx_running && own) {
+@@ -1002,5 +1030,8 @@
+ 		} else if (aprs_s.rx_running) {
+ 			audio_mux_aprs_rx(true);
+ 		}
++		LOCK();
++		aprs_s.sonde_running = sonde && aprs_s.rx_running;
++		UNLOCK();
+ 	}
+ 	if (aprs_s.rx_running) {
+@@ -1010,4 +1041,10 @@
+ 		while ((k = own ? h->rx_read(aprs_s.rxbuf, n) : (uint16_t)audio_mux_aprs_read(aprs_s.rxbuf, n)) != 0) {
+-			aprs_rx_audio(aprs_s.rxbuf, k, now_ms);
++			if (sonde) {
++				LOCK();
++				imet_feed(&aprs_s.sonde, aprs_s.rxbuf, k, now_ms);
++				UNLOCK();
++			} else {
++				aprs_rx_audio(aprs_s.rxbuf, k, now_ms);
++			}
+ 		}
+ #if CONFIG_DUAL_WATCH
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -6300,4 +6300,10 @@
+ 	r.rx_hz = sm->view.ch.rx_hz;
++#if CONFIG_APRS_RX
++	r.sonde_rx = r.fm_rx && sm->view.ch.rx_only && !sm->view.scan &&
++		r.rx_hz >= 400150000u && r.rx_hz <= 406000000u;
++	if (r.sonde_rx)
++		r.can_rf = false;	// do not interrupt the sonde with an automatic APRS beacon
++#endif
+ #endif
+ #if CONFIG_DMR
+ 	r.on_dmr = sm->dmr_running && !sm->hotspot;
+diff --git a/core/ui/ui_svc_aprs.h b/core/ui/ui_svc_aprs.h
+--- a/core/ui/ui_svc_aprs.h
++++ b/core/ui/ui_svc_aprs.h
+@@ -25,3 +25,4 @@
+ bool ui_svc_aprs_scope(int16_t out[APRS_SCOPE_SAMPLES], uint32_t *seq, uint32_t *stamp, aprs_rx_stats_t *stats);
++bool ui_svc_aprs_sonde(imet_view_t *out, uint32_t *hz, bool *active);
+ #endif
+ uint32_t ui_svc_gps_distance(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2);
+diff --git a/core/ui/ui_svc_aprs.c b/core/ui/ui_svc_aprs.c
+--- a/core/ui/ui_svc_aprs.c
++++ b/core/ui/ui_svc_aprs.c
+@@ -75,5 +75,10 @@
+ 	aprs_rx_stats(stats);
+ 	return aprs_scope_snapshot(out, seq, stamp);
+ }
+ 
++bool ui_svc_aprs_sonde(imet_view_t *out, uint32_t *hz, bool *active)
++{
++	return aprs_sonde_snapshot(out, hz, active);
++}
++
+ uint32_t ui_svc_gps_distance(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2)
+diff --git a/core/ui/ui_aprs.c b/core/ui/ui_aprs.c
+--- a/core/ui/ui_aprs.c
++++ b/core/ui/ui_aprs.c
+@@ -40,3 +40,5 @@
+ { (void)out; (void)seq; (void)stamp; memset(stats, 0, sizeof *stats); return false; }
++WEAK bool ui_svc_aprs_sonde(imet_view_t *out, uint32_t *hz, bool *active)
++{ memset(out, 0, sizeof *out); *hz = 0; *active = false; return false; }
+ #endif
+ WEAK uint32_t ui_svc_gps_distance(int32_t a, int32_t b, int32_t c, int32_t d)
+@@ -345,4 +347,4 @@
+ static uint16_t frame_count(void)
+ {
+-	return 2u + frame_addresses + (frame_len + 3u) / 4u;
++	return 3u + frame_addresses + (frame_len + 3u) / 4u;
+ }
+@@ -370,5 +372,9 @@
+ 		sb_str(&l, TR(APRS_SCOPE_TITLE, "AFSK scope"));
+ 		return;
+ 	}
+-	i -= 2u;
++	if (i == 2u) {
++		sb_str(&l, TR(SONDE_TITLE, "Weather sonde"));
++		return;
++	}
++	i -= 3u;
+ 	if (i < frame_addresses) {
+@@ -410,3 +416,4 @@
+ 	if (!i) { frame_enter(); ui_dirty(); }
+ 	else if (i == 1u) ui_push(SCR_APRS_SCOPE, 0);
++	else if (i == 2u) ui_push(SCR_APRS_SONDE, 0);
+ }
+@@ -475,4 +482,5 @@
+-	if (ui_frame()->scr == SCR_APRS_SCOPE && now_ms - scope_tick_ms >= 150u) {
++	if ((ui_frame()->scr == SCR_APRS_SCOPE || ui_frame()->scr == SCR_APRS_SONDE) &&
++	    now_ms - scope_tick_ms >= 150u) {
+ 		scope_tick_ms = now_ms;
+ 		ui_dirty();
+ 	}
+@@ -560,5 +568,78 @@
+ 	.draw = scope_draw, .key = scope_key, .enter = scope_enter,
+ };
++
++static void sonde_decimal(sbuf_t *b, int32_t x, uint32_t scale, int digits)
++{
++	uint32_t mag = x < 0 ? (uint32_t)(-(int64_t)x) : (uint32_t)x;
++	if (x < 0) sb_chr(b, '-');
++	sb_u32(b, mag / scale, 1);
++	sb_chr(b, '.');
++	sb_u32(b, mag % scale, digits);
++}
++
++static uint16_t sonde_count(void) { return 10; }
++
++static const char *sonde_body(void)
++{
++	static char text[100];
++	imet_view_t v;
++	uint32_t hz;
++	bool active;
++	ui_svc_aprs_sonde(&v, &hz, &active);
++	sbuf_t b;
++	sb_init(&b, text, sizeof text);
++	if (!active) {
++		sb_str(&b, TR(SONDE_RX_ONLY, "Select RX-only FM 400.15-406 MHz"));
++		return text;
++	}
++	sb_str(&b, "iMet / ");
++	sb_freq(&b, hz);
++	sb_chr(&b, '\n');
++	sb_str(&b, TR(SONDE_VALID_FRAMES, "CRC-valid frames"));
++	sb_chr(&b, ' ');
++	sb_u32(&b, v.gps_packets + v.ptu_packets, 1);
++	return text;
++}
++
++static void sonde_item(uint16_t i, ui_item_t *it)
++{
++	static const tr_id_t labels[] = {
++		TRN(SONDE_LAT, "Latitude"), TRN(SONDE_LON, "Longitude"), TRN(SONDE_ALT, "Altitude"),
++		TRN(SONDE_ASCENT, "Ascent"), TRN(SONDE_SATS, "Satellites"), TRN(SONDE_TIME, "UTC"),
++		TRN(SONDE_TEMP, "Temperature"), TRN(SONDE_HUM, "Humidity"), TRN(SONDE_PRESSURE, "Pressure"),
++		TRN(SONDE_BATTERY, "Battery"),
++	};
++	imet_view_t v;
++	uint32_t hz;
++	bool active;
++	ui_svc_aprs_sonde(&v, &hz, &active);
++	str_copy(it->label, sizeof it->label, tr(labels[i]));
++	sbuf_t b;
++	sb_init(&b, it->value, sizeof it->value);
++	bool gps = active && v.gps_valid && ui_st.now_ms - v.gps_ms < 10000u;
++	bool ptu = active && v.ptu_valid && ui_st.now_ms - v.ptu_ms < 10000u;
++	if ((i < 6 && !gps) || (i >= 6 && !ptu) || (i == 3 && !v.ascent_valid)) {
++		sb_str(&b, "--"); return;
++	}
++	switch (i) {
++	case 0: sb_degrees(&b, v.lat_e7); break;
++	case 1: sb_degrees(&b, v.lon_e7); break;
++	case 2: sb_i32(&b, v.altitude_m); sb_str(&b, " m"); break;
++	case 3: sonde_decimal(&b, v.ascent_centi_ms, 100, 2); sb_str(&b, " m/s"); break;
++	case 4: sb_u32(&b, v.satellites, 1); break;
++	case 5: sb_u32(&b, v.hour, 2); sb_chr(&b, ':'); sb_u32(&b, v.minute, 2);
++		sb_chr(&b, ':'); sb_u32(&b, v.second, 2); break;
++	case 6: sonde_decimal(&b, v.temperature_centi_c, 100, 2); sb_str(&b, " C"); break;
++	case 7: sonde_decimal(&b, v.humidity_centi_pct, 100, 2); sb_chr(&b, '%'); break;
++	case 8: sonde_decimal(&b, (int32_t)v.pressure_centi_hpa, 100, 2); sb_str(&b, " hPa"); break;
++	case 9: sonde_decimal(&b, v.battery_deciv, 10, 1); sb_str(&b, " V"); break;
++	}
++	it->flags |= UI_ITEM_DIM;
++}
++const ui_scr_def_t ui_aprs_sonde_screen = {
++	.name = "aprs-sonde", .flags = SF_LIST | SF_FIELD, .prefix = TRN(SONDE_TITLE, "Weather sonde"),
++	.hint = TRN(HINT_BACK, "Back"), .body = sonde_body, .count = sonde_count, .item = sonde_item,
++};
+ #endif
+ 
+ // --- Stations heard (receive builds) ---
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -69,3 +69,3 @@
+-	SCR_NEARBY_REPEATERS, SCR_APRS_FRAME, SCR_APRS_SCOPE,
++	SCR_NEARBY_REPEATERS, SCR_APRS_FRAME, SCR_APRS_SCOPE, SCR_APRS_SONDE,
+ 	SCR_COUNT
+ } ui_scr_t;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -57,4 +57,4 @@
+ #if CONFIG_APRS_RX
+-extern const ui_scr_def_t ui_aprs_frame_screen, ui_aprs_scope_screen;
++extern const ui_scr_def_t ui_aprs_frame_screen, ui_aprs_scope_screen, ui_aprs_sonde_screen;
+ #endif
+ #if CONFIG_POSITION
+@@ -10500,4 +10500,5 @@
+ 	[SCR_APRS_FRAME] = &ui_aprs_frame_screen,
+ 	[SCR_APRS_SCOPE] = &ui_aprs_scope_screen,
++	[SCR_APRS_SONDE] = &ui_aprs_sonde_screen,
+ #endif
+ #if CONFIG_GPS && CONFIG_APRS_RX

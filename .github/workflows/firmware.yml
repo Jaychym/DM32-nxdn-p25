@@ -42,7 +42,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential bison flex texinfo zlib1g-dev \
-            libgmp-dev libmpfr-dev libmpc-dev clang python3
+            libgmp-dev libmpfr-dev libmpc-dev clang python3 nlohmann-json3-dev
 
       # The C-SKY compiler and newlib are built once and kept between runs
       - name: Restore C-SKY toolchain
@@ -69,8 +69,11 @@ jobs:
         run: |
           set -eu
           T=build/current/tests/host
-          tests="radioFeaturesTest radioCoreTestNxdn radioListenBandsTest aprsRadioTest rda5807mTest voiceCipherTest dmrAesTest dmrPrivacyTest dmrCallTest dmrCallTestAes hrc7000DmrTest hrc7000AirTest p25Test p25EngineTest p25EngineTestAes p25VoiceTest
-            nxdnTest nxdnEngineTest nxdnEngineTestAes aesTest ysfTest ysfEngineTest radioCoreTestYsf
+          tests="sigToneTest ambeVoiceTest radioFeaturesTest radioCoreTestNxdn radioListenBandsTest aprsTest aprsRadioTest aprsRadioMdcTest rda5807mTest voiceCipherTest dmrAesTest dmrPrivacyTest dmrCallTest dmrCallTestAes hrc7000DmrTest hrc7000AirTest p25Test p25EngineTest p25EngineTestAes p25VoiceTest
+            dmrFecTest dmrRxChainTest dmrDataTest dmrDataServiceTest dmrDataServiceTestNoTms
+            radioCoreTest t3CodeplugTest t3PduTest t3MsTest t3AccessTest t3ViewTest
+            nxdnTest nxdnEngineTest nxdnEngineTestAes radioCoreTestNxdnScrambler ambeVoiceReplayTest radioFeaturesReplayTest
+            aesTest ysfTest ysfEngineTest radioCoreTestYsf
             radioCoreTestP25Nxdn radioCoreTestAirInterop fd6818Test m17Test m17VoiceTest radioCoreTestM17 radioCoreTestDstar
             mmdvmTest codeplugEditTest codeplugEditTestDstar codeplugTagTest settingsTest uiFlowTest uiFlowTestReplay uiFlowTestDstar"
           make -C "$T" -j4 $tests
@@ -78,26 +81,40 @@ jobs:
             (cd "$T" && ./"$t")
           done
 
-      - name: Decode current NXDN48 TX with MMDVMHost
+      - name: Check Monitor Scan and Morse with the optional modules enabled
         run: |
           set -eu
-          capture="$RUNNER_TEMP/nxdn48-capture"
-          modem="$RUNNER_TEMP/mmdvmhost"
-          mkdir -p "$capture"
-          (cd build/current/tests/host && ./radioCoreTestAirInterop "$capture")
-          git init -q "$modem"
-          git -C "$modem" fetch -q --depth=1 https://github.com/g4klx/MMDVMHost.git 6ffa6d354a2c185316201c27c831c766a25a5653
-          git -C "$modem" checkout -q --detach FETCH_HEAD
-          c++ -std=c++17 -O2 -I"$modem" "$modem"/{NXDNLICH,NXDNSACCH,NXDNFACCH1,NXDNConvolution,NXDNCRC}.cpp \
-            tests/nxdn/stubs/utils_count.cc tests/nxdn/test_nxdn_current_mmdvm.cc -o "$capture/nxdn-mmdvm"
-          "$capture/nxdn-mmdvm" "$capture/nxdn48.bin"
+          T=build/current/tests/host
+          tests="radioCoreTestMonitor radioCoreTestCw radioCoreTestMonitorCw uiSignalToolsTest"
+          make -C "$T" -j4 $tests
+          for t in $tests; do
+            (cd "$T" && ./"$t")
+          done
+          digital="radioCoreTestDstar radioCoreTestYsf radioCoreTestP25Nxdn radioCoreTestM17"
+          make -B -C "$T" -j4 CC="cc -DCONFIG_MONITOR_SCAN=1" $digital
+          for t in $digital; do
+            (cd "$T" && ./"$t")
+          done
+
+      - name: Decode digital TX with MMDVM
+        run: python3 tools/test_mmdvm_interop.py
+
+      - name: Check D-STAR GMSK receive acquisition
+        run: |
+          set -eu
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            -Isrc/dstar -Ibuild/current/core -Ibuild/current/hal \
+            src/dstar/dv_frame.c src/dstar/dv_stream.c src/dstar/dv_engine.c \
+            build/current/core/air/air_softmodem.c tests/test_dstar_gmsk.c -o "$RUNNER_TEMP/dstar-gmsk"
+          "$RUNNER_TEMP/dstar-gmsk"
 
       - name: Check channel modes, privacy and boot images in the CPS
         run: |
           set -eu
           export RFOUNDRY_SITE_FIXTURES="$RUNNER_TEMP/cps-fixtures"
           mkdir -p "$RFOUNDRY_SITE_FIXTURES"
-          make -C build/current/tests/host cpsSim
+          make -C build/current/tests/host cpsSim gfxSplashTest
+          (cd build/current/tests/host && ./gfxSplashTest)
           build/current/tests/host/cpsSim --populate --dump "$RFOUNDRY_SITE_FIXTURES/codeplug_sim.bin" </dev/null
           node --test build/current/site/tests/{modes,csv,channel-aes,bootimage}.test.mjs
 
@@ -131,13 +148,18 @@ jobs:
               manifest = json.load(f)
           enabled = set(manifest["features"].split(","))
           disabled = set(manifest["off"].split(","))
-          if not {"M17", "MDC1200"} <= enabled or {"M17", "MDC1200"} & disabled:
-              raise SystemExit("release manifest does not match the M17/MDC1200 build configuration")
+          required = {"DMR", "P25", "NXDN", "YSF", "M17", "DSTAR", "MDC1200"}
+          missing = (required - enabled) | (required & disabled)
+          if missing:
+              raise SystemExit(f"full release manifest missing features: {', '.join(sorted(missing))}")
           if "AIR_RAW" in enabled or "AIR_RAW" not in disabled:
               raise SystemExit("release manifest unexpectedly enables AIR_RAW")
+          experimental = {"MONITOR_SCAN", "CW"}
+          if experimental & enabled or not experimental <= disabled:
+              raise SystemExit("full release must leave Monitor Scan and CW off by default")
           if "BCAST_FM" not in enabled or "BCAST_FM" in disabled:
               raise SystemExit("release manifest is missing broadcast FM")
-          print("Manifest features verified: M17=y MDC1200=y AIR_RAW=n BCAST_FM=y")
+          print("Full release manifest includes all tested digital voice modes")
           PY
           for PRESET in multimode dmr-fm; do
             (
@@ -149,14 +171,15 @@ jobs:
                 --git "$GITHUB_SHA" --out "$GITHUB_WORKSPACE/dist"
             )
           done
-          MODE_ARGS=()
+          MODE_ARGS=(--experimental)
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            MODE_ARGS=(--only modes-p25 --only modes-p25-m17-dstar --only modes-p25-nxdn-m17-dstar --only modes-p25-ysf-m17-dstar)
+            MODE_ARGS=(--only modes-p25 --only modes-p25-m17-dstar --only modes-p25-nxdn-m17-dstar --only modes-p25-ysf-m17-dstar
+              --only modes-monitor-scan --only modes-p25-nxdn-ysf-cw --only modes-p25-nxdn-ysf-m17-dstar-monitor-scan-cw)
           fi
           python3 tools/build_mode_presets.py --tree "$TREE" --out dist --version "$VERSION" \
             --git "$GITHUB_SHA" --cross "$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" --jobs 4 "${MODE_ARGS[@]}"
           ls -l dist
-          cat dist/SHA256SUMS
+          (cd dist && sha256sum -c SHA256SUMS)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Keep as artifact
@@ -180,6 +203,9 @@ jobs:
             echo "---"
             echo "Imagen sin códec AMBE para el Baofeng DM-32UV, compilada desde ${GITHUB_SHA::8}. El web flasher la instala sola"
             echo "en unos minutos: https://donttellmeimcute.github.io/dm32-web-cps-flasher/ (toma el códec de tu propia radio)."
+            echo
+            echo "El firmware incluye TX de banco de 220 a 230 MHz mediante PTT manual en FM estrecha."
+            echo "Para medir la salida RF, conecta una carga ficticia de 50 Ω."
             echo
             echo '```'
             cat dist/SHA256SUMS

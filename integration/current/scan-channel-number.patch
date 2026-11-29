@@ -1,0 +1,370 @@
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index f489f7e65a4470196a6de4cc6418fcd786e99a8c..af3ae38dbfd5422c87e95015ceb3a27071d3b1cd 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -258,7 +258,7 @@ typedef struct {
+ 	uint8_t rs_led_mode;		// radio_led_mode_t; 0 keeps the original indicators
+ 	uint32_t rs_scan_lo_hz, rs_scan_hi_hz;	// 0 = no saved bounds
+ 	uint8_t rs_permit_style;		// radio_permit_style_t; 0 = by mode
+-	uint8_t home_flags;		// SETTINGS_HOME_NO_ZONE / SETTINGS_HOME_COMPACT_DUAL
++	uint8_t home_flags;		// SETTINGS_HOME_* display bits
+ 	uint8_t home_text_color;	// ui accent index, 0 = theme's own text
+ 	uint8_t digital_rx_trim;	// decoded digital voice attenuation (0 unity, 1-3 in steps of 6 dB; was reserved_ui)
+ 	uint32_t pin_salt;		// zero leaves the startup PIN off
+@@ -278,6 +278,7 @@ typedef struct {
+ // allows 16 pages (3776 bytes)
+ #define SETTINGS_HOME_NO_ZONE		0x01u
+ #define SETTINGS_HOME_COMPACT_DUAL	0x02u
++#define SETTINGS_HOME_NO_SCAN_NUMBER	0x04u
+ #define SETTINGS_PAGE_BYTES	236u
+ #define SETTINGS_PAGES_MAX	16u
+ #define SETTINGS_PAGES		((sizeof(settings_t) + SETTINGS_PAGE_BYTES - 1u) / SETTINGS_PAGE_BYTES)
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 1664f370a9acd213b225ce74987d0f60953f9f45..c5d72c921f725107a5c3b05dd1e308dd05640014 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4278,6 +4278,11 @@ msgctxt "SET_LABEL_STATUS_LEDS"
+ msgid "Status LEDs"
+ msgstr "LED de estado"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_SCAN_CHANNEL_NUMBER"
++msgid "Scan channel number"
++msgstr "Número en escaneo"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_HOME_ZONE"
+ msgid "Zone name on Home"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index be23100468a88aa3d4701c357b47cdb194a6546e..2d22fbb58b33d6a5cdda8c89f502fdcfe88323d5 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -4270,6 +4270,11 @@ msgctxt "SET_LABEL_STATUS_LEDS"
+ msgid "Status LEDs"
+ msgstr "Voyants"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_SCAN_CHANNEL_NUMBER"
++msgid "Scan channel number"
++msgstr "N° canal en scan"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_HOME_ZONE"
+ msgid "Zone name on Home"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 2170d7748fe86fe0cccb2b2b96c1f3299c7eff52..07b508d53f98e668f4e8a83f79b65f4eb23130d2 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -4270,6 +4270,11 @@ msgctxt "SET_LABEL_STATUS_LEDS"
+ msgid "Status LEDs"
+ msgstr "LED di stato"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_SCAN_CHANNEL_NUMBER"
++msgid "Scan channel number"
++msgstr "N. canale in scan"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_HOME_ZONE"
+ msgid "Zone name on Home"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 52bc2ca0909bcef332e06543a4446a7beff54ba3..984451eb0bec3cac54e2a6f299794ba3ac12175e 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -4272,6 +4272,11 @@ msgctxt "SET_LABEL_STATUS_LEDS"
+ msgid "Status LEDs"
+ msgstr "状态 LED"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_SCAN_CHANNEL_NUMBER"
++msgid "Scan channel number"
++msgstr "扫描时显示频道号"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_HOME_ZONE"
+ msgid "Zone name on Home"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index d3cdc2e4bd27d78cb07b3bdd99f9fba86c7cff8f..30261fba5c859aca052e041de31774cd54f4ed65 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -2222,6 +2222,9 @@ void ui_app_init(void)
+ 					  UI_SET_UPDOWN_HOME, UI_SET_LABEL_FIRST, UI_SET_LOW_BATTERY, UI_SET_AUTO_OFF_MIN, UI_SET_THEME, UI_SET_ACCENT,
+ 					  UI_SET_STRIP, UI_SET_VIBRATE, UI_SET_VOLUME, UI_SET_LANGUAGE,
+ 					  UI_SET_KNOB_WHEN_LOCKED, UI_SET_HOME_ZONE,
++#if CONFIG_SCAN
++					  UI_SET_SCAN_CHANNEL_NUMBER,
++#endif
+ #if CONFIG_UI_COLOR
+ 					  UI_SET_HOME_TEXT_COLOR,
+ #endif
+@@ -2337,6 +2340,9 @@ void ui_apply_setting(uint8_t id, int32_t v)
+ 	case UI_SET_HINTS: ui_st.hints = v != 0; break;
+ 	case UI_SET_LARGE_TEXT: ui_st.large_text = v != 0; break;
+ 	case UI_SET_HOME_ZONE: ui_st.home_no_zone = v == 0; break;
++#if CONFIG_SCAN
++	case UI_SET_SCAN_CHANNEL_NUMBER: ui_st.home_no_scan_number = v == 0; break;
++#endif
+ 	case UI_SET_HOME_TEXT_COLOR: ui_st.home_text_color = v >= 0 && v < UI_ACCENT_COUNT ? (uint8_t)v : 0; break;
+ 	case UI_SET_HOME_COMPACT_DUAL: ui_st.home_compact_dual = v != 0; break;
+ 	case UI_SET_AUTO_LOCK_S: ui_st.auto_lock_s = clamp_u16(v); break;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index a4bff215b08601fa49dcc21bba3d0a6066cf8dc6..f6b08b6c80a48fa68aba5a4eef57c4b1ce63cacb 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8600,6 +8600,10 @@ static const set_item_t s_display[] = {
+ #endif
+ #if CONFIG_DUAL_WATCH
+ 	TOGGLE(TRN(SET_LABEL_HOME_COMPACT_DUAL, "Hide second watch pane"), "compact display dual watch", UI_SET_HOME_COMPACT_DUAL),
++#endif
++#if CONFIG_SCAN
++	TOGGLE(TRN(SET_LABEL_SCAN_CHANNEL_NUMBER, "Scan channel number"), "hide prefix zone scan name",
++		UI_SET_SCAN_CHANNEL_NUMBER),
+ #endif
+ 	// Last, so the rows above keep their places; its search words are "language" in other languages, for a user who
+ 	// can't read the English
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index ec9e2089bf01b47ed0c8380a16a57bdc0db79501..e9da147b0e597b2bcdb7640ac996b71108f20382 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -12,6 +12,7 @@
+ #include "cjk_font.h"	// CJK_FONT_H: the line height a CJK language needs (CONFIG_LANG_ZH)
+ #include "config.h"
+ #include "radio/radio_am.h"
++#include "radio/scan.h"	// SCAN_ZONE
+ #include "codeplug/codeplug_modes.h"	// channel kinds: the mode word
+ #if CONFIG_SPLASH_IMAGE
+ #include "codeplug/codeplug_kv.h"
+@@ -1387,6 +1388,7 @@ static void draw_chips_dmr(const radio_view_t *v, const ui_state_t *s);
+ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+ {
+ 	const ui_layout_t *L = &ui_layout;
++	bool show_number = !(CONFIG_SCAN && s->home_no_scan_number && v->scan == SCAN_ZONE);
+ 	int w = gfx_width();
+ 	char buf[40], fit[40];
+ 	sbuf_t b;
+@@ -1407,8 +1409,10 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+ 		kawaii_bow(w / 2 - 9, L->channel_y - 13, ui_col.priv);
+ 		sb_init(&b, buf, sizeof buf);
+ 		if (!v->vfo) {
+-			sb_u32(&b, v->channel_number, 1);
+-			sb_chr(&b, ' ');
++			if (show_number) {
++				sb_u32(&b, v->channel_number, 1);
++				sb_chr(&b, ' ');
++			}
+ 			sb_str(&b, v->ch.name);
+ 			if (v->temporary)
+ 				sb_str(&b, GLYPH_DOT);
+@@ -1510,11 +1514,13 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+ 		return;
+ 	}
+ 
+-	// Channel number (medium, dim) and name, baselines aligned. The name uses the largest font it fits in; only a name
+-	// too long even for the small font is shortened from the middle
+-	sb_init(&b, buf, sizeof buf);
+-	sb_u32(&b, v->channel_number, 1);
+-	int x = gfx_text_width(L->medium, buf) + L->medium->w / 2;
++	// Align the channel number and name baselines. Give the name the prefix's space when the number is hidden.
++	int x = 0;
++	if (show_number) {
++		sb_init(&b, buf, sizeof buf);
++		sb_u32(&b, v->channel_number, 1);
++		x = gfx_text_width(L->medium, buf) + L->medium->w / 2;
++	}
+ 	int avail = w - x;
+ 	if (v->temporary)
+ 		avail -= L->medium->w;
+@@ -1526,7 +1532,8 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+ 	gfx_text_fit(nf, v->ch.name, avail, fit, sizeof fit);
+ 	int suffix = v->temporary ? gfx_text_width(L->medium, GLYPH_DOT) : 0;
+ 	int start = centered_home() ? (w - x - gfx_text_width(nf, fit) - suffix) / 2 : 0;
+-	gfx_text(L->medium, start, base - L->medium->ascent, buf, gfx_bpp() == 1 ? ui_col.dim : ui_col.chnum);
++	if (show_number)
++		gfx_text(L->medium, start, base - L->medium->ascent, buf, gfx_bpp() == 1 ? ui_col.dim : ui_col.chnum);
+ 	x = gfx_text(nf, start + x, nf == L->large ? y : base - nf->ascent, fit, ui_col.fg);
+ 	if (v->temporary)
+ 		gfx_text(L->medium, x, base - L->medium->ascent, GLYPH_DOT, ui_col.warn);
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index f9d6ea97416deb495337de5c3691da0432647d36..d137b92902beb791afc34a68fdf06960f905da11 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -126,6 +126,7 @@ typedef struct {
+ 	bool hints;		// the hint row is shown (Settings > Display)
+ 	bool large_text;	// Home shows only the channel and the talk target (Settings > Display)
+ 	bool home_no_zone, home_compact_dual;
++	bool home_no_scan_number;
+ 	uint8_t home_text_color;
+ 	uint8_t gps_status;	// UI_GPS_*
+ 	bool privacy;		// the next DMR transmission is encrypted
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index cd54820516d9472865dc2b5c998ea74acd1f6d43..f9218ba0a87a971578248831472775c44a173a7d 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -470,6 +470,7 @@ typedef enum {
+ 	UI_SET_SCAN_DELAY_MS,	// Tools > Zone scan speed: wait after a received call
+ 	UI_SET_DMR_ROGER,	// local Motorola-style PTT release tone
+ 	UI_SET_FM_ROGER_MDC_ID,
++	UI_SET_SCAN_CHANNEL_NUMBER,
+ 	UI_SET_COUNT
+ } ui_setting_t;
+ 
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 680eba6e030411d9069fa99cb33914437369e171..dfba1fa21ffa930896874d4da438311e5fc95cae 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -296,6 +296,9 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 		settings_read(&st);
+ 		return id == UI_SET_HOME_ZONE ? !(st.home_flags & SETTINGS_HOME_NO_ZONE) :
+ 		       (st.home_flags & SETTINGS_HOME_COMPACT_DUAL) != 0;
++	case UI_SET_SCAN_CHANNEL_NUMBER:
++		settings_read(&st);
++		return !(st.home_flags & SETTINGS_HOME_NO_SCAN_NUMBER);
+ #if CONFIG_DMR_REPLAY
+ 	case UI_SET_DMR_REPLAY:
+ 		return ui_svc_view.dmr.replay_enabled;
+@@ -555,6 +558,12 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 		settings_end(hal_millis());
+ 		return true;
+ 	}
++	case UI_SET_SCAN_CHANNEL_NUMBER:
++		st = settings_begin();
++		st->home_flags = (uint8_t)(value != 0 ? st->home_flags & ~SETTINGS_HOME_NO_SCAN_NUMBER :
++					   st->home_flags | SETTINGS_HOME_NO_SCAN_NUMBER);
++		settings_end(hal_millis());
++		return true;
+ #if CONFIG_DMR_REPLAY
+ 	case UI_SET_DMR_REPLAY:
+ 		return (value == 0 || ui_svc_view.dmr.codec) &&
+diff --git a/docs/spec/settings-store.md b/docs/spec/settings-store.md
+index 9c328c019eba221ecb61de74034c2151569f1cf9..355b3e3c31ad6d9006a75d648c9d2800ad70d5be 100644
+--- a/docs/spec/settings-store.md
++++ b/docs/spec/settings-store.md
+@@ -172,7 +172,7 @@ callsign. The own DMR ID is always the codeplug's.
+ | Tier III kill | Page 1, appended after `t3_stun`: `t3_kill`, bit 0 (`SETTINGS_T3_KILLED`) a kill taken ([dmr-trunking.md](dmr-trunking.md) 7.9): no DMR at all, in any build, until a factory reset clears it; bits 1-7 reserved (0). Then `air_epoch` (16 bits, was `reserved10[2]`): the start's number for the air modes' encryption ([air-encryption.md](air-encryption.md) 1), raised by one at every boot. 0 (an older record) = not killed |
+ | crash report | packed into spare bits, so an older record reads as off with no target: the mode (0 off, 1 ask, 2 send at once) in `accent` bits 4-5; the target's codeplug contact number (0 none, else 1..1024, 11 bits) bits 0-5 in `theme` bits 2-7 and bits 6-10 in `updown_home` bits 2-6. `theme` and `updown_home` keep their value in bits 0-1; read and write them through `settings_theme` / `settings_updown_home` and `settings_crash_*` (`settings.h`). Firmware from before reads a `theme` or `updown_home` with these bits as out of range: the dark theme and Up/Down = channel ([crash-log.md](crash-log.md) 5.2) |
+ | scan limits and LEDs | Page 1 appends `rs_led_mode` (default, scan amber, off) and both optional VFO limits in Hz. Zero keeps the original indicators and scans the entire current band. |
+-| Home appearance | Page 1 uses two reserved bytes after `rs_permit_style` for `home_flags` (zone hidden and compact dual watch) and `home_text_color` (a palette index). An older record keeps the original appearance. |
++| Home appearance | Page 1 uses two reserved bytes after `rs_permit_style` for `home_flags` (zone hidden, compact dual watch, and channel number hidden during zone scan) and `home_text_color` (a palette index). An older record keeps the original appearance. |
+ | Digital RX level | Page 1 uses the former `reserved_ui` byte as `digital_rx_trim`, 0 for the original level or 1–3 for attenuation in 6 dB steps. An older record or an unknown value keeps the original level. |
+ | talk permit style | The appended `rs_permit_style` byte lets the owner pick a chirp or three beeps across modes. Zero keeps each mode's original behavior. The existing flags still store talk-permit enable and FM roger beep. |
+ | visual style | Page 1: `classic_style` uses the first byte reserved after the VFO digital settings. Zero uses the build's default style. One uses RadioFoundry styling and boot artwork. Two uses the centered Home layout with RadioFoundry boot artwork. The appended byte `home_name_first` is 1 for a larger channel name on Pink Home, 0 for the default frequency emphasis. Older records read 0. |
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index 3673fdac24fdc060b3aeb5f8254b5bc0672c15f7..39100536fdfc9aba55ed88c230aa64e850f5491b 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -90,6 +90,8 @@ Centered Home uses the standard boot artwork and themes. On large color panels,
+ talk target where they fit, gives the status strip more height, and draws a thicker highlight divider. Its larger
+ battery and signal icons give way when unread or lock indicators need space. The Zone name on Home setting applies
+ independently of Large text. Pink Home can give the stored channel name priority over the frequency.
++When Scan channel number is off, the standard, Centered and Pink Home layouts omit the channel number prefix
++throughout a zone scan, including while held on a channel. The channel name can use the space the prefix occupied.
+ 
+ `uiSim --ellipsis` (section 7) lists what is still shortened; `uiSim --layout` fails the build on a middle ellipsis
+ with ordinary content.
+diff --git a/docs/user/12-scan.md b/docs/user/12-scan.md
+index 4a850fa80dc8f45cc271b7f9d4a56eeb596256d6..f0391d9492802a6d00057d33494d2c8d9c21aa64 100644
+--- a/docs/user/12-scan.md
++++ b/docs/user/12-scan.md
+@@ -13,6 +13,8 @@ Which radios have scan and dual watch verified is in the [Radio reference](23-ra
+ 
+ On a channel the radio scans the current zone ("Scanning this zone"). In the VFO it sweeps the band the VFO frequency
+ is in ("Scanning the band"). The status line shows SCAN, and the channel name changes as the scan moves.
++For more room for the name on Home, set **Settings > Display > Scan channel number** to **Off**.
++The number comes back when you stop the zone scan.
+ 
+ For a narrower VFO scan, tune the lower frequency and press **OK** on **Tools > Scan low**. Tune the upper frequency
+ and press **OK** on **Tools > Scan high**. The radio remembers both. When the limits are in the active band and at least
+diff --git a/docs/user/17-settings.md b/docs/user/17-settings.md
+index e6a83549060a70498d8427e97aa144dd00b0d897..b1c520c59509f1bc626ed33a44447325b26ca048 100644
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -67,6 +67,7 @@ Some settings are on the menu before the feature behind them exists, or don't ap
+ | Large text | On, Off | Off | Home shows only the status line, the channel and the talk target, large | Works |
+ | Large channel name | On, Off | Off | On Pink Home, emphasizes a stored channel’s name and keeps the frequency visible | Works |
+ | Zone name on Home | On, Off | On | Shows the active zone when there is room. The VFO still shows its frequency information. | Works |
++| Scan channel number | On, Off | On | Shows the number before the name on Home during a zone scan. Turn it off to give the name more space. | Scan builds |
+ | Home text color | Default, Red, Orange, Yellow, Teal, Light blue, Purple, Pink | Default | Changes the Home foreground without replacing transmit, receive or warning colors. The display adjusts the tint for the chosen background. | Color screens |
+ | Hide second watch pane | On, Off | Off | Home shows the selected channel and the DUAL or DW indicator. Both channels remain in the watch. | Dual watch builds |
+ | Status LEDs | Default, Scan amber, Off | Default | Gives an amber blink while a zone or VFO scan is searching, or turns the indicators off | Works |
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index abd0d6ba6bcebb9e8960d656ec68924324b4893c..da6bd0534d80c12d6d572f107c2385c95ad5d63a 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -2947,6 +2947,7 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	ui_svc_setting_set(UI_SET_HOME_NAME_FIRST, 0);
+ #endif
+ 	ui_svc_setting_set(UI_SET_HOME_ZONE, 1);
++	ui_svc_setting_set(UI_SET_SCAN_CHANNEL_NUMBER, 1);
+ 	ui_svc_setting_set(UI_SET_HOME_TEXT_COLOR, 0);
+ 	ui_svc_setting_set(UI_SET_HOME_COMPACT_DUAL, 0);
+ 	ui_svc_setting_set(UI_SET_BRIGHTNESS, 100);
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 1c49271353d6fe049bd0afd6719a5db980e1ed91..b054970bb64a3ba8156d65a42791450d39c0617a 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2227,6 +2227,55 @@ static void home_options_checks(void)
+ 	}
+ }
+ 
++#if CONFIG_SCAN
++static void scan_channel_number_checks(void)
++{
++	static const struct { const char *geom; unsigned style; bool pink; } cases[] = {
++		{ "128x64", UI_STYLE_RADIOFOUNDRY, false },
++#if CONFIG_UI_COLOR && CONFIG_UI_KAWAII
++		{ "240x320i10x5", UI_STYLE_PINK, true },
++		{ "240x320i10x5", UI_STYLE_RADIOFOUNDRY, false },
++		{ "240x320i10x5", UI_STYLE_CENTERED, false },
++#endif
++	};
++	static const char name[] = "NORTHERN LINK FM";
++	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
++		char error[240] = "";
++		const char *number = cases[i].pink ? "100 NORTHERN LINK FM" : "100";
++		sim_reset(sim_geom_find(cases[i].geom), SIM_MAP_K);
++		ui_svc_setting_set(UI_SET_CLASSIC_STYLE, cases[i].style);
++		ui_apply_setting(UI_SET_CLASSIC_STYLE, cases[i].style);
++		const radio_view_t *v = sim_view();
++		channel_t ch = v->ch;
++		zone_t zone;
++		strcpy(ch.name, name);
++		if (!codeplug_zone(v->zone_index, &zone)) {
++			puts("FAIL scan channel number: no test zone");
++			fails++;
++			return;
++		}
++		zone.channels[v->zone_pos] = 100;
++		if (!codeplug_set_channel(100, &ch) || !codeplug_set_zone(v->zone_index, &zone) ||
++		    !sim_run("dlpos:3 scankey expect:scanning=1", error, sizeof error) || !sim_text_height(number)) {
++			printf("FAIL scan channel number default [%s, style %u]: %s\n", cases[i].geom, cases[i].style, error);
++			fails++;
++			continue;
++		}
++		int name_height = sim_text_height(name);
++		if (!sim_run("back ok 7 2 up up expect:focus=Scan_channel_number ok long:back wait:2000",
++			     error, sizeof error) || ui_svc_setting_get(UI_SET_SCAN_CHANNEL_NUMBER) != 0 ||
++		    !sim_run("reboot expect:scanning=0", error, sizeof error) || !sim_text_height(number) ||
++		    !sim_run("scankey expect:scanning=1 expect:shows=SCAN", error, sizeof error) ||
++		    sim_text_height(number) || !sim_text_height(name) ||
++		    (strcmp(cases[i].geom, "128x64") == 0 && sim_text_height(name) <= name_height) ||
++		    !sim_run("back expect:scanning=0", error, sizeof error) || !sim_text_height(number)) {
++			printf("FAIL scan channel number [%s, style %u]: %s\n", cases[i].geom, cases[i].style, error);
++			fails++;
++		}
++	}
++}
++#endif
++
+ static int check_name_is_id(void)
+ {
+ 	int bad = 0;
+@@ -2325,6 +2374,9 @@ int main(void)
+ {
+ 	if (check_name_is_id() != 0)
+ 		return 1;
++#if CONFIG_SCAN
++	scan_channel_number_checks();
++#endif
+ #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR
+ 	home_name_layout_checks();
+ 	centered_home_checks();

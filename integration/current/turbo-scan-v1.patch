@@ -1,16 +1,3 @@
-diff --git a/core/radio/scan.c b/core/radio/scan.c
---- a/core/radio/scan.c
-+++ b/core/radio/scan.c
-@@ -215,7 +215,8 @@
- 	if (count == 0) {
- 		return -1;
- 	}
--	bool origin_ok = s->origin_pos < count && pos_ok(s, s->origin_pos, usable, ctx);
-+	// With priority off the ordinary sweep already checks the origin.
-+	bool origin_ok = s->cfg.priority && s->origin_pos < count && pos_ok(s, s->origin_pos, usable, ctx);
- 	if (s->cfg.priority && origin_ok && s->since_priority >= SCAN_PRIORITY_EVERY) {
- 		s->since_priority = 0;
- 		return s->origin_pos;
 diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
 --- a/core/radio/radio_sm.c
 +++ b/core/radio/radio_sm.c
@@ -49,13 +36,20 @@ diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
  }
  
  // Dual watch (SCAN_DUAL): the receiver alternates between two channels, dual[0] and dual[1], skip flags ignored. With
-@@ -4400,7 +4420,8 @@
+@@ -5055,12 +5075,13 @@
  	} else {
--		int pos = scan_next_pos(sc, sm->zone.count, scan_usable, sm);
- 		channel_t ch;
--		if (pos < 0 || !channel_read(sm->zone.channels[pos], &ch)) {
++		channel_t ch;
 +		scan_read_ctx_t ctx = { sm, &ch };
-+		int pos = scan_next_pos(sc, sm->zone.count, scan_cached_usable, &ctx);
+ 		int pos;
+-		if (sc->peeking && !scan_pos_skipped(sc, sc->sweep_pos) && scan_usable(sc->sweep_pos, sm))
++		if (sc->peeking && !scan_pos_skipped(sc, sc->sweep_pos) && scan_cached_usable(sc->sweep_pos, &ctx))
+ 			pos = sc->sweep_pos;
+ 		else
+-			pos = scan_next_pos(sc, sm->zone.count, scan_usable, sm);
++			pos = scan_next_pos(sc, sm->zone.count, scan_cached_usable, &ctx);
+ 		sc->peeking = false;
+-		channel_t ch;
+-		if (pos < 0 || !channel_read(sm->zone.channels[pos], &ch)) {
 +		if (pos < 0) {
  			scan_stop(sm, false, now_ms);
  			return false;

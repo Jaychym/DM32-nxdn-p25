@@ -1,0 +1,62 @@
+diff --git a/core/settings/settings.c b/core/settings/settings.c
+--- a/core/settings/settings.c
++++ b/core/settings/settings.c
+@@ -221,6 +221,23 @@
+ 			if (found && read_slot(sk, lk, r) == SLOT_VALID) {
+ 				uint16_t nk = (uint16_t)(r[10] | (r[11] << 8));
+ 				memcpy((uint8_t *)&live + k * SETTINGS_PAGE_BYTES, &r[HDR], nk < page_len(k) ? nk : page_len(k));
++#if CONFIG_STARTUP_PIN
++				// A short, CRC-valid legacy page may end inside a new credential.
++				// Never interpret a salt without its complete verifier as a configured PIN.
++				if (k == 1) {
++					size_t end = k * SETTINGS_PAGE_BYTES + nk;
++					if (end < offsetof(settings_t, pin_verifier) + sizeof live.pin_verifier) {
++						live.pin_salt = 0;
++						memset(live.pin_verifier, 0, sizeof live.pin_verifier);
++						live.pin_protect_programming = 0;
++						live.startup_digits = 0;
++					}
++					if (end < offsetof(settings_t, cps_read_verifier) + sizeof live.cps_read_verifier) {
++						live.cps_read_salt = 0;
++						memset(live.cps_read_verifier, 0, sizeof live.cps_read_verifier);
++					}
++				}
++#endif
+ 				whole = whole && nk == page_len(k) && qk == seq0 - k;
+ 				valid_mask |= 1u << sk;	// part of the set in force: saves must not erase it either
+ 			} else {
+diff --git a/tests/host/settingsTest.c b/tests/host/settingsTest.c
+--- a/tests/host/settingsTest.c
++++ b/tests/host/settingsTest.c
+@@ -1231,8 +1231,31 @@
+ static void test_startup_pin(void)
+ {
+ 	sim_flash_create(FLASH_SIZE, &map);
+ 	boot();
+ 	CHECK(settings_pin_can_store() && !settings_pin_enabled() && !settings_pin_matches(12345));
++	// Legacy flash records with a length ending inside a credential cannot enable it.
++	settings_t old;
++	settings_pin_set(12345, 0x12345678, 6);
++	settings_read_pin_set(987654, 12345);
++	settings_read(&old);
++	const uint16_t pin_end = (uint16_t)(offsetof(settings_t, pin_verifier) + sizeof old.pin_verifier - SETTINGS_PAGE_BYTES);
++	const uint16_t read_end = (uint16_t)(offsetof(settings_t, cps_read_verifier) + sizeof old.cps_read_verifier - SETTINGS_PAGE_BYTES);
++	for (unsigned i = 0; i < 3; ++i) {
++		const uint16_t lengths[] = { (uint16_t)(pin_end - 1), pin_end, (uint16_t)(read_end - 1) };
++		sim_flash_create(FLASH_SIZE, &map);
++		put_record(&map, 0, 0, 1, SETTINGS_LAYOUT | (1u << SETTINGS_PAGE_SHIFT),
++			   lengths[i], (const uint8_t *)&old + SETTINGS_PAGE_BYTES, true, true);
++		put_record(&map, 0, 1, 2, SETTINGS_LAYOUT, SETTINGS_PAGE_BYTES, &old, true, true);
++		boot();
++		settings_pin_boot();
++		CHECK(settings_pin_enabled() == (i != 0));
++		CHECK(settings_pin_matches(12345) == (i != 0));
++		CHECK(!settings_read_pin_enabled());
++		CHECK(!settings_read_pin_matches(987654));
++	}
++	sim_flash_create(FLASH_SIZE, &map);
++	boot();
++	settings_pin_boot();
+ 	CHECK(settings_startup_digits() == 6 && !settings_read_pin_enabled());
+ 	settings_read_pin_set(987654, 12345);
+ 	CHECK(settings_read_pin_enabled() && !settings_pin_enabled() && !settings_programming_allowed());

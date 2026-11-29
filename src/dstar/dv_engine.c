@@ -12,6 +12,7 @@ const air_mode_t dstar_air_mode = {
 	.name = "D-STAR",
 	.profile = {
 		.sym_rate = 4800, .levels = 2, .shape = AIR_SHAPE_GAUSS, .shape_param = 50,
+		// 6.25 kHz DV channel raster; bw is the supported board RF filter, not the raster.
 		.dev_outer_hz = 1200, .timing = AIR_TIMING_CONTINUOUS, .bw = RADIO_BW_12K5,
 		.sync_every_syms = DSTAR_FRAME_BITS * DSTAR_SUPERFRAME_FRAMES,
 		.idle = DSTAR_IDLE_DIBITS, .nsyncs = 4,
@@ -79,10 +80,11 @@ static void fill(void *ctx)
 				e->tail = true;
 				symbols(e, dstar_end, DSTAR_END_BITS);
 			} else {
-				static const uint8_t idle[3] = {0x66, 0x66, 0x66};
+				uint8_t slow[DSTAR_SLOW_DATA_BYTES];
+				dstar_slow_header(e->slow_header, e->seq, slow);
 				if (!have_voice)
 					memcpy(voice, dstar_silence, sizeof(voice));
-				dstar_frame_encode(frame, voice, idle, e->seq);
+				dstar_frame_encode(frame, voice, slow, e->seq);
 				e->seq = (e->seq + 1u) % DSTAR_SUPERFRAME_FRAMES;
 				symbols(e, frame, DSTAR_FRAME_BITS);
 			}
@@ -116,6 +118,7 @@ bool dstar_engine_prime(dstar_engine_t *e, const dstar_header_t *header)
 	if (air_session_tx_state(&e->session) != AIR_TX_IDLE || !(e->session.fit & AIR_FIT_TX))
 		return false;
 	uint8_t bits[DSTAR_OPEN_BYTES];
+	dstar_header_pack(header, e->slow_header);
 	dstar_open_bits(header, bits);
 	symbols(e, bits, DSTAR_OPEN_BITS);
 	e->stopping = e->tail = false;

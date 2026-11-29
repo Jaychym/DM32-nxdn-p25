@@ -11,9 +11,24 @@ frequency and hold OK to save. The web Codeplug Editor shows D-STAR when
 the radio reports the feature. The channel tag stores the mode and the
 receive-only setting alongside the channel's standard frequencies.
 
+D-STAR DV uses a nominal 6.25 kHz channel raster. The VFO's Auto step is
+6.25 kHz in D-STAR; explicit step settings remain available. Quick displays
+`6.25k` as a fixed nominal channel designation, not an RF filter setting.
+The DM-32UV's supported narrow FM digital RF path uses the 12.5 kHz filter
+profile. Do not substitute an unverified FD6818 register value or change
+deviation to imitate a narrower receive filter. Occupied bandwidth and actual
+filter response still require measurements on hardware.
+
 The incoming source appears on the home screen after a valid header. The VFO
 and channels with both repeater fields blank use direct routing. With URCALL
 blank, the radio sends `CQCQCQ`.
+
+In simplex, the DM-32 sends an additional 120 ms of alternating bit sync before
+the standard opening header so a receiver can settle after key-up. The microphone
+queue buffers the initial speech during acquisition. The independent MMDVM replay
+checks the opening callsign and routing after discarding the first 100 ms of
+queued symbols. Over-the-air acquisition on the IC-705 and IC-9700 still needs
+confirmation.
 
 ## External hotspot
 
@@ -36,7 +51,10 @@ single-frequency repeater (SFR) to leave more main RAM free. CPS, APRS
 transmit and receive, iGate, KISS, DMR Tier III, and the custom startup image
 are available in this build.
 
-The radio header, sync, and slow-data idle follow JARL's
+Each DV superframe repeats the opening callsigns, routing flags, and header CRC in the
+slow-data field. A receiver that missed the opening can recover this information during
+the call. The regression reconstructs these bytes from an independent MMDVM receiver.
+The radio header and sync follow JARL's
 [D-STAR specification](https://www.jarl.org/English/7_dstar/STD7_0_E.pdf),
 sections 4.1 and 6 and appendices 1–2. Microphone and speaker blocks go through
 a fixed-point first-generation AMBE voice implementation. Its decoder uses the
@@ -46,6 +64,14 @@ uses the software implementation and the idle vocoder's RAM window. DMR and
 NXDN still require the compatible factory AMBE+2 codec. Preserve it with the
 RadioFoundry serial stub if already installed or merge it locally from a
 supported manufacturer firmware file when using the factory loader.
+
+The TX encoder uses the unvoiced amplitude estimate when it transmits an unvoiced
+frame. It also compensates for measured high-frequency loss before quantizing the
+harmonic amplitudes. An offline comparison used three Flite voices (slt, rms and
+awb), sampled at 8 kHz, and mbelib's independent 2400-bit/s decoder. Relative
+to the 350–1600 Hz speech bands, the median level deficit at 2800–3700 Hz
+fell from 3.5–4.6 dB to 0.3–1.1 dB across those voices. This measures spectral
+balance on synthetic speech. Listening tests on an ID-92AD remain pending.
 
 The channel regression checks both protected words and both uncoded words
 against the original ISC-licensed DSD interleave schedule. A software bench

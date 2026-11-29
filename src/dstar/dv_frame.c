@@ -6,8 +6,7 @@
 #include <limits.h>
 #include <string.h>
 
-#define HEADER_WITH_FCS (DSTAR_HEADER_BYTES + 2)
-#define HEADER_TRELLIS_STEPS (HEADER_WITH_FCS * 8 + 2)
+#define HEADER_TRELLIS_STEPS (DSTAR_HEADER_WITH_FCS * 8 + 2)
 #define INTERLEAVER_ROWS 24
 #define CONV_STATES 4
 
@@ -60,18 +59,44 @@ static void scramble(uint8_t air[DSTAR_HEADER_AIR_BYTES])
 	}
 }
 
-void dstar_header_encode(const dstar_header_t *header, uint8_t air[DSTAR_HEADER_AIR_BYTES])
+void dstar_header_pack(const dstar_header_t *header, uint8_t raw[DSTAR_HEADER_WITH_FCS])
 {
-	uint8_t raw[HEADER_WITH_FCS] = {0};
 	memcpy(raw, header, DSTAR_HEADER_BYTES);
 	uint16_t fcs = header_fcs(raw);
 	raw[DSTAR_HEADER_BYTES] = (uint8_t)fcs;
 	raw[DSTAR_HEADER_BYTES + 1] = (uint8_t)(fcs >> 8);
+}
+
+// JARL 6.4: each tagged five-byte fragment spans two three-byte slow-data fields.
+void dstar_slow_header(const uint8_t raw[DSTAR_HEADER_WITH_FCS], uint8_t sequence,
+	uint8_t slow[DSTAR_SLOW_DATA_BYTES])
+{
+	memset(slow, 0x66, DSTAR_SLOW_DATA_BYTES);
+	if (!sequence || sequence >= DSTAR_SUPERFRAME_FRAMES)
+		return;
+	unsigned offset = ((sequence - 1u) / 2u) * 5u;
+	if (offset >= DSTAR_HEADER_WITH_FCS)
+		return;
+	unsigned count = DSTAR_HEADER_WITH_FCS - offset;
+	if (count > 5)
+		count = 5;
+	if (sequence & 1u) {
+		slow[0] = 0x50u | count;
+		memcpy(slow + 1, raw + offset, count < 2 ? count : 2);
+	} else if (count > 2) {
+		memcpy(slow, raw + offset + 2, count - 2);
+	}
+}
+
+void dstar_header_encode(const dstar_header_t *header, uint8_t air[DSTAR_HEADER_AIR_BYTES])
+{
+	uint8_t raw[DSTAR_HEADER_WITH_FCS];
+	dstar_header_pack(header, raw);
 
 	memset(air, 0, DSTAR_HEADER_AIR_BYTES);
 	uint8_t state = 0;
 	for (unsigned i = 0; i < HEADER_TRELLIS_STEPS; ++i) {
-		uint8_t in = i < HEADER_WITH_FCS * 8 ? bit(raw, i) : 0;
+		uint8_t in = i < DSTAR_HEADER_WITH_FCS * 8 ? bit(raw, i) : 0;
 		uint8_t pair = convolution(state, in);
 		set_bit(air, air_index(2 * i), pair & 1u);
 		set_bit(air, air_index(2 * i + 1), pair >> 1);
@@ -90,7 +115,7 @@ bool dstar_header_decode(const uint8_t air[DSTAR_HEADER_AIR_BYTES], dstar_header
 {
 	uint8_t bits[DSTAR_HEADER_AIR_BYTES];
 	uint8_t survivors[HEADER_TRELLIS_STEPS];
-	uint8_t raw[HEADER_WITH_FCS] = {0};
+	uint8_t raw[DSTAR_HEADER_WITH_FCS] = {0};
 	const unsigned unreachable = UINT_MAX / 2;
 	unsigned metric[CONV_STATES] = {0, unreachable, unreachable, unreachable};
 
@@ -116,7 +141,7 @@ bool dstar_header_decode(const uint8_t air[DSTAR_HEADER_AIR_BYTES], dstar_header
 	// Two zero tail bits guarantee that the final state is zero.
 	uint8_t state = 0;
 	for (unsigned i = HEADER_TRELLIS_STEPS; i-- > 0;) {
-		if (i < HEADER_WITH_FCS * 8)
+		if (i < DSTAR_HEADER_WITH_FCS * 8)
 			set_bit(raw, i, state & 1u);
 		state = (state >> 1) | (((survivors[i] >> state) & 1u) << 1);
 	}

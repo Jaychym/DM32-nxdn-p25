@@ -6,13 +6,16 @@
 #include "board.h"
 #include "codeplug/codeplug.h"
 #include "radio/radio.h"
+#include "radio/mic_gain_pcm.h"
+#include "dsp/fxp.h"
 #include "radio/digital_rx_trim.h"
 #include "radio_dstar.h"
 #include "dstar_codeplug.h"
 #include "ambe_wire.h"
 #include "dv_engine.h"
 
-#define QUEUE 8u
+#define QUEUE 16u // retain mic frames during simplex acquisition and the protected header
+#define SIMPLEX_ACQUIRE_MS 120u
 #define PCM_PERIOD_US (AUDIO_BLOCK_MS * 1000u)
 #define MAX_CODEC_DEBT_US (2u * PCM_PERIOD_US)
 #define STACK_BYTES 8192u
@@ -119,6 +122,21 @@ typedef struct {
 	dstar_radio_t *radio;
 } audio_block_t;
 
+static void encode_mic(dstar_ambe_t *codec, const int16_t *mic, int16_t *spk, uint8_t *raw)
+{
+	uint16_t requested = mic_gain_step_q8(radio_dstar_mic_gain());
+	uint16_t gain = mic_gain_limit_q8(mic, AUDIO_BLOCK_SAMPLES, requested);
+	if (gain == 256u) {
+		dstar_ambe_encode(codec, mic, raw);
+		return;
+	}
+	// The speaker is silent on TX. Borrow its block; the frame gain cannot clip PCM.
+	for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; i++)
+		spk[i] = fxp_sat16(((int32_t)mic[i] * gain) / 256);
+	dstar_ambe_encode(codec, spk, raw);
+	memset(spk, 0, AUDIO_BLOCK_SAMPLES * sizeof(*spk));
+}
+
 static void codec_block(void *arg)
 {
 	audio_block_t *b = arg;
@@ -143,7 +161,7 @@ static void codec_block(void *arg)
 	if (sending) {
 		if (!b->mic)
 			return;
-		dstar_ambe_encode(&r->codec, b->mic, raw);
+		encode_mic(&r->codec, b->mic, b->spk, raw);
 		dstar_ambe_wire_encode(raw, frame);
 		put(&r->tx, gen, frame);
 	} else {
@@ -318,6 +336,8 @@ static bool tx_prepare(void)
 	pause(r);
 	STORE(r->rx.tail, LOAD(r->rx.head));
 	STORE(r->tx_gen, (uint8_t)(LOAD(r->tx_gen) + 1u));
+	if (!(r->header.flags[0] & DSTAR_FLAG_REPEATER))
+		air_session_tx_preamble(&r->engine.session, DSTAR_IDLE_DIBITS, SIMPLEX_ACQUIRE_MS);
 	return dstar_engine_prime(&r->engine, &r->header);
 }
 

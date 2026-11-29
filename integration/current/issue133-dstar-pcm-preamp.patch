@@ -1,0 +1,106 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index afbddeb5..f9b5137f 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -961,6 +961,9 @@ const hal_radio_t dm32_radio = {
+ #endif
+ 	.status = status,
+ 	.audio = audio,
++#if CONFIG_DSTAR
++	.dstar_mic_preamp_q8 = 512u,	// +6 dB for the quiet microphone PCM path
++#endif
+ 	.volume = NULL,
+ 	.fm_squelch_l1_margin = 2,	// loosen level 1 within the close hysteresis
+ #if CONFIG_REF_TRIM
+diff --git a/core/dstar/radio_dstar.c b/core/dstar/radio_dstar.c
+index c0db37eb..1f7621ea 100644
+--- a/core/dstar/radio_dstar.c
++++ b/core/dstar/radio_dstar.c
+@@ -124,6 +124,9 @@ typedef struct {
+ static void encode_mic(dstar_ambe_t *codec, const int16_t *mic, int16_t *spk, uint8_t *raw)
+ {
+ 	uint16_t requested = mic_gain_step_q8(radio_dstar_mic_gain());
++	uint16_t preamp = board.radio->dstar_mic_preamp_q8;
++	if (preamp != 0)
++		requested = (uint16_t)(((uint32_t)requested * preamp + 128u) / 256u);
+ 	uint16_t gain = mic_gain_limit_q8(mic, AUDIO_BLOCK_SAMPLES, requested);
+ 	if (gain == 256u) {
+ 		dstar_ambe_encode(codec, mic, raw);
+diff --git a/docs/spec/hardware-dm32.md b/docs/spec/hardware-dm32.md
+index b411db96..742e801c 100644
+--- a/docs/spec/hardware-dm32.md
++++ b/docs/spec/hardware-dm32.md
+@@ -1180,6 +1180,9 @@ With no receive tone RadioFoundry writes the DCS 0x2E / 0x2F pair, which is also
+ 
+ ## 9. Audio path
+ 
++D-STAR uses a 6 dB software preamp on the microphone PCM stream. The AMBE encoder receives the result of the
++manual Mic gain and the preamp together, limited by the peak of each frame.
++
+ | Element | Detail |
+ |---|---|
+ | Mic | into the C7000 codec ADC (MIC input 2: CR_MIC2 bit 6 = 1) |
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index 3d344512..f83a2039 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -327,6 +327,8 @@ Squelch level 0 (always open) and the APRS hold (`RADIO_SQL_CLOSE_POLLS_APRS`) k
+ 
+ Settings > Talk & listen > Mic gain has steps 0–10. Step 5 uses the board's own levels (`core/radio/mic_gain.c`).
+ The steps are 2 dB apart for hardware gain. Software DMR and D-STAR use +12 dB at step 9 and +16 dB at step 10.
++A board can add D-STAR preamp gain to compensate for quiet microphone PCM. The peak limiter bounds the combined
++gain as one linear scale for the frame before AMBE encoding.
+ The UI stores it (`settings_t.mic_gain`) and applies it at start-up and on each change with `radio_set_mic_gain()`;
+ the debug link's SETTING op 29 sets it in RAM only.
+ 
+diff --git a/hal/hal_radio.h b/hal/hal_radio.h
+index d027ad67..7a547cce 100644
+--- a/hal/hal_radio.h
++++ b/hal/hal_radio.h
+@@ -91,6 +91,8 @@ typedef struct {
+ 	// start, so any task may call it. NULL = no gain in the board's audio path: DMR then scales the samples before the
+ 	// vocoder and FM stays as it is
+ 	void (*mic_gain)(int8_t db);
++	// Optional D-STAR PCM preamp, Q8: zero keeps the captured microphone level.
++	uint16_t dstar_mic_preamp_q8;
+ 	// Optional: the reference oscillator trim, parts per billion (the Freq trim setting, -10000..+10000 in steps of
+ 	// 100; core/radio/ref_trim.h). Positive raises the reference. It moves receive and transmit together, FM and DMR. Any task may call it. The board applies
+ 	// it now (false) or at the next tune (true: the caller asks the radio task for one, radio_req_retune). NULL = the
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 4de96014..7dcd2aad 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -12588,17 +12588,21 @@ static void test_dstar_memory(void)
+ 	// Manual gain must reach the far-end PCM when the board has no microphone gain hook.
+ 	uint8_t saved_gain = radio_mic_gain();
+ 	int32_t saved_ui_gain = ui_svc_setting_get(UI_SET_MIC_GAIN);
+-	uint64_t energy[4];
+-	for (unsigned i = 0; i < 4; i++) {
++	uint64_t energy[5];
++	for (unsigned i = 0; i < 5; i++) {
+ 		unsigned headers = dstar_far.headers;
+ 		if (i < 3) {
+ 			radio_set_mic_gain((uint8_t)(i * MIC_GAIN_UNITY));
+-		} else {
++		} else if (i == 3) {
+ 			CHECK(ui_svc_setting_set(UI_SET_MIC_GAIN, MIC_GAIN_STEPS));
+ 			ui_svc_apply(UI_SET_MIC_GAIN, MIC_GAIN_STEPS);
+ 			CHECK(ui_svc_setting_set(UI_SET_MIC_AGC, 1));
+ 			ui_svc_apply(UI_SET_MIC_AGC, 1);
+ 			CHECK(radio_mic_gain() == MIC_GAIN_UNITY && (ambeVoiceEncodeOptions() & VOCODER_OPT_AGC) != 0);
++		} else {
++			// DM-32UV's preamp raises quiet PCM even at the center mic setting.
++			fake_radio.dstar_mic_preamp_q8 = 512u;
++			radio_set_mic_gain(MIC_GAIN_UNITY);
+ 		}
+ 		req(RREQ_PTT, 1);
+ 		run(1000);
+@@ -12615,6 +12619,8 @@ static void test_dstar_memory(void)
+ 	CHECK(energy[0] > 0 && energy[1] > 6 * energy[0] && energy[1] < 16 * energy[0]);
+ 	CHECK(energy[2] > 12 * energy[1] && energy[2] < 50 * energy[1]);
+ 	CHECK(energy[3] * 100 > energy[2] * 90 && energy[3] * 100 < energy[2] * 110);
++	CHECK(energy[4] > 2 * energy[1] && energy[4] < 7 * energy[1]);
++	fake_radio.dstar_mic_preamp_q8 = 0;
+ 	// The external station transmits a DV reply and the handheld plays it.
+ 	dstar_header_t reply = dstar_far.header;
+ 	memcpy(reply.my, "N0CALL  ", 8);

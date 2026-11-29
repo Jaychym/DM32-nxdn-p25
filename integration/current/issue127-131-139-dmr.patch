@@ -1,0 +1,284 @@
+diff --git a/drivers/modem/hrc7000/hrc7000_dmr.c b/drivers/modem/hrc7000/hrc7000_dmr.c
+--- a/drivers/modem/hrc7000/hrc7000_dmr.c
++++ b/drivers/modem/hrc7000/hrc7000_dmr.c
+@@ -65,7 +65,7 @@
+ #define RX_IDLE_TICKS		20u	// slot timing but nothing taken for 600 ms: the timing is stale
+ #define POST_TX_HOLD_TICKS	5u	// after a direct transmission: an answer is awaited on our slot timing for 150 ms
+ #define SLOT_US			30000u
+-#define TC_LOCK			4u	// a repeater's slot numbering: this many BS bursts in a row with TC alternating
++#define TC_LOCK			4u	// a repeater's slot numbering: this many consistent BS observations
+ #define TC_LOCK_WAIT_TICKS	33u	// an aligned start through a repeater waits this long for the lock (1 s)
+ #define PA_OFF_US		20000u	// the PA goes off at the first tick at least this long after the RF TX interrupt
+ #define STALL_US		200000u
+@@ -583,7 +583,12 @@
+ 	bool early = us < SLOT_US / 2u;
+ 	uint32_t slot = e->tick - (early ? 1u : 0u);
+ 	e->st.rx_deframe_ms = (uint8_t)(us / 1000u > 255u ? 255u : us / 1000u);
+-	bool next = e->tc_agree > 0 && s->tc != e->tc_prev && slot - e->tc_tick == 1u;
++	// Sparse repeaters can deliver the same TC every 60 ms. Require distinct observations
++	// consistent with the tick parity; repeated TC at 30 ms is still a failed lock.
++	uint32_t gap = slot - e->tc_tick;
++	if (e->tc_agree && gap == 0u && s->tc == e->tc_prev)
++		return;
++	bool next = e->tc_agree > 0 && gap >= 1u && gap <= 2u && (uint32_t)(s->tc ^ e->tc_prev) == (gap & 1u);
+ 	e->tc_agree = next ? (uint8_t)(e->tc_agree < 255u ? e->tc_agree + 1u : 255u) : 1u;
+ 	e->tc_prev = s->tc;
+ 	e->tc_tick = slot;
+@@ -838,11 +843,15 @@
+ 		for (uint8_t i = 0; i < DMR_VOICE_BYTES; i++) {
+ 			b->payload[i] = e->dev->buf[C7_VOICE_RAM + i];
+ 		}
+-		if (e->emb_pending) {
+-			memcpy(b->lc, e->emb_rx, 9);
+-			b->lc_valid = true;
+-			e->emb_pending = false;
+-		}
++		uint8_t bit = (uint8_t)(1u << s.chip_slot);
++		if (e->emb_pending & bit) {
++			// LC from one chip slot must not be attached to a different call.
++			if ((uint32_t)(e->tick - e->emb_tick[s.chip_slot]) <= 4u) {
++				memcpy(b->lc, e->emb_rx[s.chip_slot], 9);
++				b->lc_valid = true;
++			}
++			e->emb_pending &= (uint8_t)~bit;
++		}
+ 		e->voice_chip_slot = (int8_t)s.chip_slot;
+ 		e->voice_tick = e->tick;
+ 		e->voice_slots |= (uint8_t)(1u << s.chip_slot);
+@@ -853,8 +862,9 @@
+ 			b->payload[i] = e->dev->buf[C7_RX_RAM + i];
+ 		}
+ 		switch (s.kind) {
+-		case DMR_BURST_VOICE_LC_HEADER:
+-			memcpy(b->lc, b->payload, 9);
++		case DMR_BURST_VOICE_LC_HEADER:
++			e->emb_pending &= (uint8_t)~(1u << s.chip_slot);
++			memcpy(b->lc, b->payload, 9);
+ 			b->lc_valid = true;
+ 			e->listen_voice = e->tx_state != TXS_IDLE;
+ 			// The call's voice follows on this slot: burst A gets the flag too (stock sets it from the call's start)
+@@ -862,8 +872,9 @@
+ 			e->voice_slot_tick[s.chip_slot] = e->tick;
+ 			e->st.rx_lc_header++;
+ 			break;
+-		case DMR_BURST_TERMINATOR_LC:
+-			memcpy(b->lc, b->payload, 9);
++		case DMR_BURST_TERMINATOR_LC:
++			e->emb_pending &= (uint8_t)~(1u << s.chip_slot);
++			memcpy(b->lc, b->payload, 9);
+ 			b->lc_valid = true;
+ 			if (e->voice_chip_slot == (int8_t)s.chip_slot) {
+ 				e->voice_chip_slot = -1;
+@@ -950,12 +961,15 @@
+ 		if (list & SYS_LATE_LC) {
+ 			// Embedded LC assembled from a superframe: in the RX RAM (2.8), handed over with the next voice burst
+ 			e->st.late_entry++;
+-			if ((r(e, C7_RX_TYPE_INFO) & RTI_CS) == 0) {
+-				for (uint8_t i = 0; i < 9; i++) {
+-					e->emb_rx[i] = e->dev->buf[C7_RX_RAM + i];
+-				}
+-				e->emb_pending = true;
+-			}
++			uint32_t info = r(e, C7_RX_TYPE_INFO);
++			uint8_t cs = (uint8_t)((info >> 19) & 1u);
++			if ((info & RTI_CS) == 0) {
++				for (uint8_t i = 0; i < 9; i++) {
++					e->emb_rx[cs][i] = e->dev->buf[C7_RX_RAM + i];
++				}
++				e->emb_tick[cs] = e->tick;
++				e->emb_pending |= (uint8_t)(1u << cs);
++			}
+ 		}
+ 		if (list & SYS_DEFRAME) {
+ 			rx_burst(e);
+diff --git a/drivers/modem/hrc7000/hrc7000_dmr.h b/drivers/modem/hrc7000/hrc7000_dmr.h
+--- a/drivers/modem/hrc7000/hrc7000_dmr.h
++++ b/drivers/modem/hrc7000/hrc7000_dmr.h
+@@ -163,7 +163,7 @@
+ 	uint32_t voice_slot_tick[2];
+ 	int8_t tc_slot[2];	// TS (1/2) of each chip slot, learned from BS-sync bursts (TC), 0 unknown
+ 	bool rx_bs;		// the last burst taken was BS-sourced (a repeater)
+-	uint8_t tc_agree;	// BS bursts in a row, one per slot, with TC alternating (the lock: TC_LOCK)
++	uint8_t tc_agree;	// consecutive BS observations consistent with slot parity (TC_LOCK)
+ 	uint8_t tc_prev;	// TC of the last BS burst, and its tick
+ 	uint32_t tc_tick;
+ 	uint8_t tc_est;		// TC estimate of the slot now starting (toggled every tick)
+@@ -175,8 +175,9 @@
+ 	uint8_t slc_seen;
+ 	uint8_t slc_last[5];
+ 	uint8_t cc_cur;		// receive code; LOCAL_CC uses cfg.cc during TX
+-	bool emb_pending;	// late entry: an embedded LC waits for the next voice burst
+-	uint8_t emb_rx[9];
++	uint8_t emb_pending;	// bit n: pending embedded LC on chip slot n
++	uint8_t emb_rx[2][9];
++	uint32_t emb_tick[2];
+ 	// Transmit
+ 	uint8_t tx_state;
+ 	uint8_t tx_timing;
+diff --git a/tests/host/hrc7000DmrTest.c b/tests/host/hrc7000DmrTest.c
+--- a/tests/host/hrc7000DmrTest.c
++++ b/tests/host/hrc7000DmrTest.c
+@@ -1487,7 +1487,65 @@
+ 	now -= us;
+ }
+ 
+-static void test_tx_repeater_lock(void)
++static void test_rx_duplex_lc_isolation(void)
++{
++	setup();
++	hrc7000_dmr_run(&eng);
++	const dmr_config_t cfg = { .own_id = 1234, .cc = 3, .access = DMR_ACCESS_IMPOLITE, .repeater = true };
++	hrc7000_dmr_configure(&eng, &cfg);
++	dmr_burst_t b;
++	for (uint8_t cs = 0; cs < 2; cs++) {
++		memset(buf + C7_RX_RAM, 0xA0 + cs, 9);
++		REG(C7_RX_TYPE_INFO) = rti(6, 0, 3, 1, cs, cs);
++		REG(C7_SYS_INTERP_LIST) = 1u << 2;
++		hrc7000_dmr_isr_sys(&eng);
++		REG(C7_SYS_INTERP_LIST) = 0;
++	}
++	deframe(rti(6, 0, 3, 1, 1, 1));
++	CHECK(count_kind(DMR_EV_BURST_RX, &b) == 1 && b.ts == 2 && b.lc_valid && b.lc[0] == 0xA1);
++	deframe(rti(6, 0, 3, 1, 0, 0));
++	CHECK(count_kind(DMR_EV_BURST_RX, &b) == 1 && b.ts == 1 && b.lc_valid && b.lc[0] == 0xA0);
++	deframe(rti(1, 0, 3, 1, 0, 0));
++	CHECK(count_kind(DMR_EV_BURST_RX, &b) == 1 && !b.lc_valid);
++	memset(buf + C7_RX_RAM, 0xB0, 9);
++	REG(C7_RX_TYPE_INFO) = rti(6, 0, 3, 1, 0, 0);
++	REG(C7_SYS_INTERP_LIST) = 1u << 2;
++	hrc7000_dmr_isr_sys(&eng);
++	REG(C7_SYS_INTERP_LIST) = 0;
++	deframe(rti(0, DMR_BURST_TERMINATOR_LC, 3, 1, 0, 0));
++	count_kind(DMR_EV_BURST_RX, NULL);
++	deframe(rti(1, 0, 3, 1, 0, 0));
++	CHECK(count_kind(DMR_EV_BURST_RX, &b) == 1 && !b.lc_valid);
++}
++
++static void test_tx_repeater_sparse_lock(void)
++{
++	for (uint8_t tc = 0; tc < 2; tc++) {
++		setup();
++		hrc7000_dmr_run(&eng);
++		const dmr_config_t cfg = { .own_id = 1234, .cc = 1, .access = DMR_ACCESS_IMPOLITE, .repeater = true };
++		hrc7000_dmr_configure(&eng, &cfg);
++		for (unsigned k = 0; k < 4; k++) {
++			tick(false);
++			tick(false);
++			deframe_at(rti(0, DMR_BURST_IDLE, 1, 1, tc, tc), 25000);
++			count_kind(0xFF, NULL);
++			CHECK(eng.tc_agree == k + 1);
++		}
++		CHECK(hrc7000_dmr_tx_begin(&eng, DMR_TIMING_ALIGNED, (int8_t)(tc + 1), DMR_ACCESS_IMPOLITE));
++		dmr_tx_burst_t h = { .kind = DMR_BURST_VOICE_LC_HEADER, .len = 9 };
++		CHECK(hrc7000_dmr_tx_queue(&eng, &h));
++		tick(false);
++		CHECK(eng.st.txb_tc_agree >= 4 && eng.st.tx_rejected == 0);
++		tick(true);
++		tick(true);
++		CHECK(eng.st.tx_bursts == 1 && eng.st.tx_rejected == 0);
++		hrc7000_dmr_tx_abort(&eng);
++		tick(true);
++	}
++}
++
++static void test_tx_repeater_lock(void)
+ {
+ 	// The repeater's slots: slot n (started at the n-th tick from here) carries TC n & 1. Its burst's deframe comes
+ 	// late in slot n, or just after the interrupt that starts slot n + 1; the first TX-vector interrupt a slot after
+@@ -1878,7 +1936,9 @@
+ int main(void)
+ {
+ 	test_pure();
+-	test_rx();
++	test_rx();
++	test_rx_duplex_lc_isolation();
++	test_tx_repeater_sparse_lock();
+ 	test_rx_voice_no_lc();
+ 	test_rx_sfr_both_copies();
+ 	test_rx_slot_arg();
+diff --git a/core/dmr/call/dmr_call.c b/core/dmr/call/dmr_call.c
+--- a/core/dmr/call/dmr_call.c
++++ b/core/dmr/call/dmr_call.c
+@@ -201,7 +201,7 @@
+ 	dmr_aes_t aes;
+ 	uint32_t aes_pi_mi;
+ 	uint8_t tx_pi[12];
+-	bool tx_pi_left;
++	uint8_t tx_pi_left;
+ 	bool stage_enc;
+ 	// Late entry (RX): the stream runs from a late entry, not a PI header; the burst-F single block and the MI
+ 	// fragments of the current superframe. On TX, the fragments of the superframe in hand, built from tx_le_mi
+@@ -1539,8 +1539,8 @@
+ 		if (s.tx_pi_left) {	// between the voice LC headers and burst A, as the receivers expect it
+ 			if (!tx_put(DMR_BURST_PI_HEADER, 0, true, s.tx_pi, sizeof(s.tx_pi)))
+ 				return;
+-			s.tx_pi_left = false;
+-			continue;
++			s.tx_pi_left--;
++			continue;
+ 		}
+ #endif
+ 		if (s.stop_req && s.voice_index == 0 && !tx_tail_hold()) {
+@@ -1668,8 +1668,8 @@
+ 	s.queue_cap = s.modem->tx_queue_space();
+ 	s.headers_left = DMR_CALL_TX_HEADERS;
+ #if DMR_AES_ON
+-	s.tx_pi_left = false;
+-	s.stage_enc = false;
++	s.tx_pi_left = 0;
++	s.stage_enc = false;
+ 	if (s.cfg.cipher_key != NULL) {
+ 		// An MI no transmission had before (air_nonce.h), its keystream and the PI header that carries it
+ 		uint8_t n[AES_BLOCK_BYTES], nonce_key[AES256_KEY_BYTES] = { 0 };
+@@ -1689,7 +1689,8 @@
+ 
+ 		s.tx_pi[10] = (uint8_t)(crc >> 8);
+ 		s.tx_pi[11] = (uint8_t)crc;
+-		s.tx_pi_left = true;
++		// Identical PI copies before voice tolerate loss of the first cold-start header.
++		s.tx_pi_left = 2;
+ 		// Late entry: burst F carries our key ID and algorithm as a single block, so a receiver that joins
+ 		// mid-call can start its keystream without the PI header (a modem that can't send it leaves the chip's
+ 		// own RC encoder on burst F)
+diff --git a/tests/host/dmrCallTest.c b/tests/host/dmrCallTest.c
+--- a/tests/host/dmrCallTest.c
++++ b/tests/host/dmrCallTest.c
+@@ -3035,7 +3035,7 @@
+ 	static uint8_t key[32];
+ 	static uint8_t air_v[40][27], air_i[40], pi[12];
+ 	dmr_call_config_t c = base_cfg();
+-	unsigned nv = 0, at_pi = 0, at_voice = 0;
++	unsigned nv = 0, at_pi = 0, at_voice = 0, pi_count = 0;
+ 
+ 	for (int i = 0; i < 32; i++)
+ 		key[i] = (uint8_t)(i * 7 + 1);
+@@ -3052,10 +3052,15 @@
+ 	for (unsigned i = 0; i < sim.air_count; i++) {
+ 		sim_air_t *a = &sim.air[i];
+ 
+-		if (a->kind == DMR_BURST_PI_HEADER && !at_pi) {
+-			at_pi = i;
+-			memcpy(pi, a->payload, 12);
+-		}
++		if (a->kind == DMR_BURST_PI_HEADER) {
++			if (!pi_count) {
++				at_pi = i;
++				memcpy(pi, a->payload, 12);
++			} else {
++				CHECK(!memcmp(pi, a->payload, 12));
++			}
++			pi_count++;
++		}
+ 		if (a->kind == DMR_BURST_VOICE && nv < 40) {
+ 			if (!at_voice)
+ 				at_voice = i;
+@@ -3068,7 +3073,8 @@
+ 	uint32_t mi;
+ 	uint16_t crc = (uint16_t)(dmr_crc_ccitt(pi, 10) ^ DMR_CRC_MASK_PI);
+ 
+-	CHECK(at_pi > 0 && at_pi < at_voice && sim.air[at_pi - 1].kind == DMR_BURST_VOICE_LC_HEADER);
++	CHECK(pi_count == 2 && at_pi > 0 && at_pi + 2 == at_voice && sim.air[at_pi - 1].kind == DMR_BURST_VOICE_LC_HEADER);
++	CHECK(sim.air[at_pi + 1].kind == DMR_BURST_PI_HEADER);
+ 	CHECK(dmrVoiceCipherPiParse(pi, alg, &kid, &mi) && kid == 14 && mi != 0 && pi[10] == (uint8_t)(crc >> 8) && pi[11] == (uint8_t)crc);
+ 	CHECK(sim.air[0].payload[1] == 0x10 && sim.air[0].payload[2] == DMR_SVC_PRIVACY);
+ 	CHECK(nv >= 12 && air_i[0] == 0);

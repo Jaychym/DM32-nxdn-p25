@@ -249,6 +249,10 @@ void dstar_ambe_encode(dstar_ambe_t *c, const int16_t pcm[MBE_FRAME_LEN], uint8_
 	p->L = n;
 	p->w0 = w0[b[0]];
 	unsigned harmonics_per_band = (UINT32_C(0x20000000) + p->w0 / 2u) / p->w0;
+	// An unpitched frame transmits all four bands as noise. Estimate its
+	// amplitudes with the same noise model the receiver will synthesize.
+	if (!pitched)
+		e.period4 = 0;
 	mbe_est_params(&c->estimate, c->scratch, &e, p, harmonics_per_band, 4);
 	if (pitched) {
 		unsigned best = UINT_MAX;
@@ -267,7 +271,12 @@ void dstar_ambe_encode(dstar_ambe_t *c, const int16_t pcm[MBE_FRAME_LEN], uint8_
 	int32_t sum = 0;
 	for (unsigned i = 0; i < n; i++) {
 		int32_t a = p->a[i] == MBE_A_SILENT ? -8 * Q11 : p->a[i] - VOICE_GAIN;
-		if (!voicing[b[1]][band(p->w0, i)])
+		// The decoded TX envelope loses presence above 1.5 kHz. Compensate in the
+		// log-amplitude model before quantization, leaving silent bins and pitch alone.
+		unsigned freq_band = band(p->w0, i);
+		if (p->a[i] != MBE_A_SILENT && freq_band > 2)
+			a += (int32_t)(freq_band - 2u) * (Q11 / 8);
+		if (!voicing[b[1]][freq_band])
 			a -= noise_gain[b[0]];
 		residual[i] = fxp_clamp(a, -8 * Q11, 14 * Q11) - residual[i];
 		sum += residual[i];
