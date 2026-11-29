@@ -1,0 +1,118 @@
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -27,2 +27,3 @@
+ #define RADIO_POLL_MS		25	// status poll and squelch period
++#define RADIO_TURBO_SCAN_MS	20u	// experimental shortest zone scan visit
+ #define RADIO_RETUNE_SETTLE_MS	400	// RREQ_RETUNE: tune once the reference trim has held this long
+@@ -380,3 +380,4 @@
+ #if CONFIG_SCAN
+ 	scan_t scan;
++	bool turbo_scan;	// enabled by the hardware radio task; host tests opt in explicitly
+ 	radio_dual_ref_t dual[2];	// SCAN_DUAL: the two channels
+@@ -540,3 +540,20 @@
+ } radio_sm_t;
+ 
++// Only accelerate empty-channel visits at the existing fastest zone setting.
++// DMR, other modes, dual watch, VFO and reception/probe/hold use normal polling.
++static inline bool radio_sm_scan_fast(const radio_sm_t *sm)
++{
++#if CONFIG_SCAN
++	return sm->turbo_scan && sm->scan.kind == SCAN_ZONE && sm->scan.phase == SCAN_PH_LISTEN &&
++	       sm->set.zone_scan_dwell_ms == RADIO_ZONE_SCAN_DWELL_MIN_MS &&
++	       !sm->view.am && !sm->view.bcast && !sm->view.monitor && !sm->ptt && !sm->hotspot &&
++	       sm->view.state != RS_TX && sm->view.state != RS_TX_DENIED &&
++	       (sm->view.ch.mode == RADIO_MODE_FM || sm->view.ch.mode == RADIO_MODE_P25 ||
++	        sm->view.ch.mode == RADIO_MODE_NXDN);
++#else
++	(void)sm;
++	return false;
++#endif
++}
++
+ // Start-up: the codeplug and the settings (core/settings): the saved zone, channel or VFO, else zone 0 and its
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -5196,3 +5196,6 @@
+ 	bool dmr = sm->view.ch.mode == RADIO_MODE_DMR;
+ 	bool air = air_mode(sm->view.ch.mode);
++	bool fast = radio_sm_scan_fast(sm);
++	// Restore the normal settle before sampling a DMR or other non-turbo stop.
++	sc->cfg.settle_ms = fast ? RADIO_TURBO_SCAN_MS : RADIO_SCAN_ZONE_SETTLE_MS;
+ 	bool carrier = scan_carrier_heard(sm, st, now_ms);
+@@ -5250,3 +5250,5 @@
+ 		uint16_t dwell = sc->kind == SCAN_ZONE ? sm->set.zone_scan_dwell_ms : sm->set.scan_dwell_ms;
++		if (fast)
++			dwell = RADIO_TURBO_SCAN_MS;
+ 		// DMR's idle slot lasts 30 ms. Two 25 ms polls can both fall in it; three polls cannot.
+ 		if (dmr && dwell < RADIO_SCAN_DMR_DWELL_MS)
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -130,2 +130,5 @@
+ 	radio_sm_shown_view(&sm, &shared_view);	// a roaming survey visit: the screens keep the site it left
++#if CONFIG_SCAN
++	shared_view.scan_steps = sm.scan.steps;
++#endif
+ 	shared_serial = sm.serial;
+@@ -235,3 +235,7 @@
+-			next_poll = radio_deadline_advance(next_poll, period, xTaskGetTickCount());
++			// Keep a complete interval after an overrun; choose the interval for the newly tuned channel.
++			TickType_t next_period = radio_sm_scan_fast(&sm) ? pdMS_TO_TICKS(RADIO_TURBO_SCAN_MS) : period;
++			if (next_period == 0)
++				next_period = 1;
++			next_poll = radio_deadline_advance(next_poll, next_period, xTaskGetTickCount());
+ 		}
+ 		publish();
+@@ -400,1 +400,4 @@
+ 	radio_sm_init(&sm, hal_millis());
++#if CONFIG_SCAN
++	sm.turbo_scan = true;
++#endif
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -520,3 +520,4 @@
+ 	uint16_t scan_probes;	// this scan: stops probed (a carrier at the end of the dwell)
+ 	uint16_t scan_synced;	// ... stops where sync was heard (DMR: bursts with the channel's color code)
++	uint32_t scan_steps;	// actual receiver advances in this scan, for debug-link benchmarking
+ 	bool rx2;		// dual watch hears both channels at once: the second receiver has the one not selected
+diff --git a/core/debuglink/debuglink_view_radio.c b/core/debuglink/debuglink_view_radio.c
+--- a/core/debuglink/debuglink_view_radio.c
++++ b/core/debuglink/debuglink_view_radio.c
+@@ -200,2 +200,3 @@
+ 	dl_text(t, "scan_probes=%u\nscan_synced=%u\n", v->scan_probes, v->scan_synced);
++	dl_text(t, "scan_steps=%u\n", (unsigned)v->scan_steps);
+ 	// Dual watch: the two channels ("vfo", or zone index:position), the selected one and the one the receiver is on
+diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -1400,3 +1400,23 @@
++static void test_turbo_scan_timing(void)
++{
++	start();
++	sm.turbo_scan = true;
++	radio_settings_t s = sm.set;
++	s.zone_scan_dwell_ms = RADIO_ZONE_SCAN_DWELL_MIN_MS;
++	radio_sm_set_settings(&sm, &s, now);
++	req(RREQ_SCAN, RSCAN_ZONE);
++	CHECK(sm.view.zone_pos == 1 && radio_sm_scan_fast(&sm));
++	now += RADIO_TURBO_SCAN_MS;
++	radio_sm_poll(&sm, now);
++	CHECK(sm.view.zone_pos == 4);
++	// Next FM stop can advance at 20 ms; DMR returns to normal polling.
++	now += RADIO_TURBO_SCAN_MS;
++	radio_sm_poll(&sm, now);
++	CHECK(sm.view.zone_pos == 5 && sm.view.ch.mode == RADIO_MODE_DMR);
++	CHECK(!radio_sm_scan_fast(&sm));
++	req(RREQ_SCAN, RSCAN_STOP);
++}
++
+ static void test_vfo_scan(void)
+ {
+ 	start();
+@@ -4000,2 +4000,3 @@
+ 	test_zone_scan_timing_options();
++	test_turbo_scan_timing();
+ 	test_vfo_scan();
