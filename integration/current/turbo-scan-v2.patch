@@ -124,3 +124,25 @@ diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
  	test_fast_dmr_scan();
 +	test_turbo_scan_timing();
  #if CONFIG_TONE_SCAN
+diff --git a/boards/dm32/freertos_board.h b/boards/dm32/freertos_board.h
+--- a/boards/dm32/freertos_board.h
++++ b/boards/dm32/freertos_board.h
+@@ -15,8 +15,16 @@
+ #else
+ // Smaller digital-mode sets can use larger task frames after LTO.
+ // Add space for those stacks while keeping the same heap headroom.
+-#define configTOTAL_HEAP_SIZE	(32 * 1024 + 512 + 1280)
++#if !CONFIG_NXDN
++// Reduced builds without NXDN have a deeper scan/request call graph.
++// Monitor Scan + CW exceeded the static stack margin by 4 bytes.
++// Allocate another 64 words and the matching heap space, not a smaller margin.
++#define configTOTAL_HEAP_SIZE	(32 * 1024 + 512 + 1280 + 256)
++#define RADIO_TASK_STACK	896
++#else
++#define configTOTAL_HEAP_SIZE	(32 * 1024 + 512 + 1280)
++#define RADIO_TASK_STACK	832
++#endif
+ #define START_TASK_STACK	704
+-#define RADIO_TASK_STACK	832
+ #define UI_TASK_STACK_WORDS	688
+ #endif
