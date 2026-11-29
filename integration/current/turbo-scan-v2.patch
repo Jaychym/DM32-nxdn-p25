@@ -80,13 +80,18 @@ diff --git a/core/radio/radio.h b/core/radio/radio.h
  	uint16_t scan_synced;	// ... stops where sync was heard (DMR: bursts with the channel's color code)
 +	uint32_t scan_steps;	// actual receiver advances in this scan, for debug-link benchmarking
  	bool rx2;		// dual watch hears both channels at once: the second receiver has the one not selected
-diff --git a/core/debuglink/debuglink_view_radio.c b/core/debuglink/debuglink_view_radio.c
---- a/core/debuglink/debuglink_view_radio.c
-+++ b/core/debuglink/debuglink_view_radio.c
-@@ -200,2 +200,3 @@
- 	dl_text(t, "scan_probes=%u\nscan_synced=%u\n", v->scan_probes, v->scan_synced);
-+	dl_text(t, "scan_steps=%u\n", (unsigned)v->scan_steps);
- 	// Dual watch: the two channels ("vfo", or zone index:position), the selected one and the one the receiver is on
+diff --git a/core/debuglink/debuglink_view.c b/core/debuglink/debuglink_view.c
+--- a/core/debuglink/debuglink_view.c
++++ b/core/debuglink/debuglink_view.c
+@@ -622,4 +622,8 @@
+ 	case DL_VIEW_LINK:
+ 		link_section(t);
++		// Optional scan telemetry: never overflow the existing debug reply.
++		// Keep it with uptime_ms for rate measurements, not in the crowded features view.
++		if (!t->full && t->cap - t->len > sizeof("scan_steps=4294967295\n"))
++			dl_text(t, "scan_steps=%u\n", (unsigned)v->scan_steps);
+ 		break;
+ 	case DL_VIEW_FEATURES:
 diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
 --- a/tests/host/radioFeaturesTest.c
 +++ b/tests/host/radioFeaturesTest.c
